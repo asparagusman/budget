@@ -85,21 +85,27 @@
 
   /* ---- charts ----
      --chart-total is ink: a household total, or a chart with one series.
-     --chart-line-1…5 are IDENTITY colours — "which account / which
+     --chart-line-1…10 are IDENTITY colours — "which account / which
      category" — handed out per id by lib/entity-colors.js so the same
-     account is the same colour on every chart. Teal, violet, pink, brown,
-     slate: each a different family from the four hues that already mean
-     something (red 25, amber 80, green 152, the accent blue 259), and
-     separated from them and from each other by lightness as well as hue. A
-     series in red or green would read as money out or in; one in blue would
-     read as "click here". Five, not more: a sixth hue that clears all of
-     that doesn't exist, and past five a legend does the identifying anyway. */
+     account is the same colour on every chart. Teal, violet, rose, brown,
+     sky, orange, blue, lime, plum, magenta: one more than the household has
+     accounts, because with five, four accounts shared a colour with another.
+     They were searched for, not picked by eye: in both themes every pair is
+     at least 16 apart (OKLab ×100), at least 8 apart with red-green colour
+     blindness, and clear of the four hues that already mean something (red
+     25, amber 80, green 152, the accent blue 259). Change one and the rest
+     have to be checked against it. */
   --chart-total: oklch(0.42 0.02 264);
-  --chart-line-1: oklch(0.55 0.09 195);
-  --chart-line-2: oklch(0.52 0.15 305);
-  --chart-line-3: oklch(0.7 0.13 350);
-  --chart-line-4: oklch(0.48 0.07 55);
-  --chart-line-5: oklch(0.7 0.04 235);
+  --chart-line-1: oklch(0.51 0.077 185);
+  --chart-line-2: oklch(0.64 0.193 296);
+  --chart-line-3: oklch(0.72 0.166 11);
+  --chart-line-4: oklch(0.42 0.101 56);
+  --chart-line-5: oklch(0.68 0.101 224);
+  --chart-line-6: oklch(0.59 0.149 55);
+  --chart-line-7: oklch(0.46 0.22 268);
+  --chart-line-8: oklch(0.7 0.17 122);
+  --chart-line-9: oklch(0.42 0.164 322);
+  --chart-line-10: oklch(0.58 0.22 345);
 }
 
 /* ---- dark by system preference, unless explicitly set to light ---- */
@@ -131,11 +137,16 @@
     --shadow-raised: 0 4px 10px oklch(0 0 0 / 35%), 0 20px 48px oklch(0 0 0 / 50%);
 
     --chart-total: oklch(0.86 0.01 264);
-    --chart-line-1: oklch(0.7 0.09 195);
-    --chart-line-2: oklch(0.68 0.13 305);
-    --chart-line-3: oklch(0.8 0.1 350);
-    --chart-line-4: oklch(0.56 0.08 55);
-    --chart-line-5: oklch(0.78 0.04 235);
+    --chart-line-1: oklch(0.5 0.087 185);
+    --chart-line-2: oklch(0.74 0.139 296);
+    --chart-line-3: oklch(0.84 0.083 11);
+    --chart-line-4: oklch(0.52 0.097 55);
+    --chart-line-5: oklch(0.83 0.11 224);
+    --chart-line-6: oklch(0.69 0.093 56);
+    --chart-line-7: oklch(0.56 0.22 268);
+    --chart-line-8: oklch(0.82 0.186 122);
+    --chart-line-9: oklch(0.57 0.132 322);
+    --chart-line-10: oklch(0.72 0.22 345);
   }
 }
 
@@ -167,11 +178,16 @@
   --shadow-raised: 0 4px 10px oklch(0 0 0 / 35%), 0 20px 48px oklch(0 0 0 / 50%);
 
   --chart-total: oklch(0.86 0.01 264);
-  --chart-line-1: oklch(0.7 0.09 195);
-  --chart-line-2: oklch(0.68 0.13 305);
-  --chart-line-3: oklch(0.8 0.1 350);
-  --chart-line-4: oklch(0.56 0.08 55);
-  --chart-line-5: oklch(0.78 0.04 235);
+  --chart-line-1: oklch(0.5 0.087 185);
+  --chart-line-2: oklch(0.74 0.139 296);
+  --chart-line-3: oklch(0.84 0.083 11);
+  --chart-line-4: oklch(0.52 0.097 55);
+  --chart-line-5: oklch(0.83 0.11 224);
+  --chart-line-6: oklch(0.69 0.093 56);
+  --chart-line-7: oklch(0.56 0.22 268);
+  --chart-line-8: oklch(0.82 0.186 122);
+  --chart-line-9: oklch(0.57 0.132 322);
+  --chart-line-10: oklch(0.72 0.22 345);
 }
 
 @theme {

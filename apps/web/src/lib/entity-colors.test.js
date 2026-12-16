@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { colorFor, entityColors } from "./entity-colors.js";
+import { colorFor, entityColors, partColors } from "./entity-colors.js";
 
 const IDS = [
   "3f1c2a9e-0b7d-4c55-9a51-1d2e3f4a5b6c",
@@ -30,14 +30,39 @@ describe("entityColors", () => {
   });
 
   it("reuses the palette rather than failing when there are more ids than colours", () => {
-    const many = Array.from({ length: 9 }, (_, i) => `id-${i}`);
+    const many = Array.from({ length: 14 }, (_, i) => `id-${i}`);
     const colors = entityColors(many);
-    expect(colors.size).toBe(9);
-    for (const value of colors.values()) expect(value).toMatch(/^var\(--chart-line-[1-5]\)$/);
+    expect(colors.size).toBe(14);
+    for (const value of colors.values()) expect(value).toMatch(/^var\(--chart-line-([1-9]|10)\)$/);
   });
 
   it("only ever hands out CSS variables, never resolved colours", () => {
     for (const value of entityColors(IDS).values()) expect(value).toMatch(/^var\(--/);
+  });
+});
+
+describe("partColors", () => {
+  const owners = entityColors(IDS);
+  const [first, second] = /** @type {[string, string]} */ (IDS);
+
+  it("gives a part its owner's colour", () => {
+    const colors = partColors([{ id: "invest", ownerId: first }, { id: "house", ownerId: second }], owners);
+    expect(colors.get("invest")).toBe(owners.get(first));
+    expect(colors.get("house")).toBe(owners.get(second));
+  });
+
+  it("never gives two parts one colour, even when they share an owner or have none", () => {
+    const parts = [
+      { id: "a", ownerId: null },
+      { id: "b", ownerId: first },
+      { id: "c", ownerId: first },
+      { id: "d", ownerId: second },
+    ];
+    const colors = partColors(parts, owners);
+    expect(new Set(colors.values()).size).toBe(4);
+    // The one with no owner is listed first, and still doesn't take theirs.
+    expect(colors.get("b")).toBe(owners.get(first));
+    expect(colors.get("d")).toBe(owners.get(second));
   });
 });
 

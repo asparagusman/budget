@@ -2,7 +2,7 @@ import { Link } from "@tanstack/react-router";
 import { ALLOCATION_SECTIONS, splitLeftover } from "@budget/engine";
 import { PencilIcon } from "lucide-react";
 import { Button } from "@/components/ui/button.jsx";
-import { accountName } from "@/components/allocation-proportion-bar.jsx";
+import { accountName } from "@/components/allocation-pie.jsx";
 import { GoodLifeFidelity } from "@/components/good-life-fidelity.jsx";
 import { Money } from "@/components/money.jsx";
 import { CADENCE_PERIOD_NOUNS } from "@/lib/constants.js";

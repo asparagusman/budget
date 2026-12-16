@@ -2,7 +2,7 @@ import { ChevronDownIcon, ChevronUpIcon, CopyIcon } from "lucide-react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button.jsx";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip.jsx";
-import { AllocationProportionBar } from "@/components/allocation-proportion-bar.jsx";
+import { AccountsPie } from "@/components/allocation-pie.jsx";
 import { Delta } from "@/components/delta.jsx";
 import { Money } from "@/components/money.jsx";
 import { Notice } from "@/components/notice.jsx";
@@ -202,7 +202,7 @@ export function PreviewPanel({ rows, inputs, result, accounts, current, thenLabe
         thenLabel={thenLabel}
         totalPerPayCents={totalPerPayCents}
       />
-      <AllocationProportionBar result={result} accounts={accounts} />
+      <AccountsPie result={result} accounts={accounts} />
     </div>
   );
 }

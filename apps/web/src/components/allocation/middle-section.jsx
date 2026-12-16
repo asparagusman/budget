@@ -11,6 +11,7 @@ import {
 import { Input } from "@/components/ui/input.jsx";
 import { InputGroup, InputGroupAddon, InputGroupInput, InputGroupText } from "@/components/ui/input-group.jsx";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select.jsx";
+import { LinesPie } from "@/components/allocation-pie.jsx";
 import { InlineError } from "@/components/notice.jsx";
 import { Money } from "@/components/money.jsx";
 import { CADENCE_PERIOD_NOUNS } from "@/lib/constants.js";
@@ -517,6 +518,21 @@ export function MiddleSection({
           Add a line
         </Button>
       </div>
+
+      <LinesPie
+        accounts={accounts}
+        noun={noun}
+        lines={lines.map((line) => {
+          const resolved = resolvedById.get(line.id);
+          return {
+            id: line.id,
+            label: line.label,
+            accountId: line.accountId || null,
+            perMonthCents: resolved?.perMonthCents ?? 0,
+            shownCents: resolved ? inCadencePair(resolved, view, payCadence) : 0,
+          };
+        })}
+      />
     </section>
   );
 }

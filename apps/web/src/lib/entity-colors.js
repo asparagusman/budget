@@ -25,6 +25,11 @@ const PALETTE = /** @type {const} */ ([
   "var(--chart-line-3)",
   "var(--chart-line-4)",
   "var(--chart-line-5)",
+  "var(--chart-line-6)",
+  "var(--chart-line-7)",
+  "var(--chart-line-8)",
+  "var(--chart-line-9)",
+  "var(--chart-line-10)",
 ]);
 
 /**
@@ -65,6 +70,43 @@ export function entityColors(ids) {
     colors.set(id, /** @type {string} */ (PALETTE[slot]));
   }
 
+  return colors;
+}
+
+/**
+ * Colours for the parts of something that already has coloured owners: the
+ * lines of a plan, each paying into an account. A part wears its owner's
+ * colour, so "Invest" and the account it goes to match from one chart to the
+ * next. When two parts share an owner, or one has none, the later part takes a
+ * colour no owner uses, then any this chart hasn't.
+ *
+ * @param {{ id: string, ownerId: string | null }[]} parts in the order they are listed
+ * @param {Map<string, string>} owners from `entityColors()`
+ * @returns {Map<string, string>}
+ */
+export function partColors(parts, owners) {
+  /** @type {Map<string, string>} */
+  const colors = new Map();
+  /** @type {Set<string>} */
+  const used = new Set();
+  /** @type {string[]} */
+  const waiting = [];
+  for (const { id, ownerId } of parts) {
+    const own = ownerId === null ? undefined : owners.get(ownerId);
+    if (own === undefined || used.has(own)) {
+      waiting.push(id);
+      continue;
+    }
+    used.add(own);
+    colors.set(id, own);
+  }
+  const owned = new Set(owners.values());
+  for (const id of waiting) {
+    const spare =
+      PALETTE.find((c) => !used.has(c) && !owned.has(c)) ?? PALETTE.find((c) => !used.has(c)) ?? "var(--chart-total)";
+    used.add(spare);
+    colors.set(id, spare);
+  }
   return colors;
 }
 

@@ -6,7 +6,7 @@ import {
   equivalent,
   householdStageGoals,
 } from "@budget/engine";
-import { accountName } from "@/components/allocation-proportion-bar.jsx";
+import { accountName } from "@/components/allocation-pie.jsx";
 import { draftLineToEngine } from "@/lib/allocation-draft.js";
 
 /** @import { AllocationResult, Cadence, Cents, TransferDelta } from "@budget/engine" */

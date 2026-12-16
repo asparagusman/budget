@@ -3,7 +3,7 @@ import { CheckIcon, HistoryIcon, PencilIcon, RotateCcwIcon, Trash2Icon, XIcon } 
 import { Badge } from "@/components/ui/badge.jsx";
 import { Button } from "@/components/ui/button.jsx";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select.jsx";
-import { accountName } from "@/components/allocation-proportion-bar.jsx";
+import { accountName } from "@/components/allocation-pie.jsx";
 import { Money } from "@/components/money.jsx";
 import { CADENCE_PERIOD_NOUNS } from "@/lib/constants.js";
 import { formatIsoDate, localIsoDate } from "@/lib/dates.js";
