@@ -3,6 +3,9 @@ import { z } from "zod";
 const incomeVariantFields = {
   name: z.string().trim().min(1, "Name is required").max(160),
   notes: z.string().trim().max(2000).nullable().optional(),
+  // Null: the household's primary pay schedule. The API checks it exists and
+  // is live.
+  payScheduleId: z.string().uuid().nullable().optional(),
   sortOrder: z.number().int().default(0),
 };
 

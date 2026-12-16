@@ -1,4 +1,4 @@
-import { computeAllocation, equivalent, mustAt } from "@budget/engine";
+import { composeAllocationLines, computeAllocation, equivalent, HOUSEHOLD_LINE_IDS, mustAt } from "@budget/engine";
 import {
   accounts as accountsTable,
   allocationLines,
@@ -9,10 +9,13 @@ import {
   costCategories,
   incomeLines,
   incomeVariants,
+  leftoverSplitSchema,
   people as peopleTable,
+  settings,
   variableBudgets,
 } from "@budget/schema";
 import { eq } from "drizzle-orm";
+import { discardDraft, staysInUseOn } from "../allocation.js";
 import { normaliseDestination } from "./parse.js";
 
 /** @import { AllocationLine, Cadence, Cents } from "@budget/engine" */
@@ -35,11 +38,15 @@ import { normaliseDestination } from "./parse.js";
 //   of — everything the operator tuned after the first import is left alone
 //   (see REIMPORT_RULES, which is also what the preview tells them).
 //
-//   NEVER ACTIVATES AN ALLOCATION. Imported plan lines land in a DRAFT
-//   version. An active version's lines are immutable (phases/08-allocation.md
-//   "Constraints"), and more importantly the app does not get to decide what
-//   the household's standing orders are — the operator applies the draft
-//   (phases/README.md "The one rule").
+//   MIDDLE LINES ONLY, NEVER IN USE. A plan stores just its middle section
+//   (Save, Invest & Give); fixed costs, essentials and leftover are built by
+//   the engine on every compute. The workbook's cost and leftover rows are
+//   still read, for the preview and the reconciliation, but not written.
+//   Imported lines land in a DRAFT version. An active version's lines are
+//   immutable (phases/08-allocation.md "Constraints"), and more importantly the
+//   app does not get to decide what the household's standing orders are — the
+//   operator applies the draft and puts the plan in use (phases/README.md "The
+//   one rule"). An import never marks a plan in use.
 //
 //   ONE TRANSACTION. An import that half-lands is worse than one that fails:
 //   the second run would see partial natural keys and reconcile against a
@@ -83,9 +90,12 @@ function validateSelection(plan, selection) {
   // accounts.
   /** @type {Set<string>} */
   const needed = new Set();
+  // Only the middle lines are written, so only they need an account. A cost or
+  // leftover row's destination is used if it is mapped (the spending account)
+  // and is otherwise ignored.
   for (const p of plan.plans) {
     for (const line of p.lines) {
-      if (selected.has(line.key) && line.destinationKey) needed.add(line.destinationKey);
+      if (isMiddle(line) && selected.has(line.key) && line.destinationKey) needed.add(line.destinationKey);
     }
   }
   for (const balance of plan.balances) {
@@ -101,7 +111,7 @@ function validateSelection(plan, selection) {
   }
 
   for (const p of plan.plans) {
-    const hasSelectedLine = p.lines.some((line) => selected.has(line.key));
+    const hasSelectedLine = p.lines.some((line) => isMiddle(line) && selected.has(line.key));
     if (!hasSelectedLine) continue;
     const variantKey = selection.planVariants[p.key] ?? (p.variantAmbiguous ? null : p.variantKey);
     if (!variantKey) {
@@ -140,6 +150,30 @@ function sameName(a, b) {
 }
 
 /**
+ * The rows a plan stores: its middle section, stage 2. Stage 1 (costs) and
+ * stage 3 (leftover) are built by the engine, so those rows aren't written.
+ *
+ * @param {{ stage: number }} line
+ */
+const isMiddle = (line) => line.stage === 2;
+
+/**
+ * The account whose id makes a transfer a no-op. Prefers whatever the
+ * operator has already flagged; falls back to the destination the spreadsheet
+ * itself labels "no move required", which is the same statement in the
+ * workbook's own words. Never invents one.
+ *
+ * @param {string | null} flagged
+ * @param {ImportPlan} plan
+ * @param {Record<string, string>} accountIdByDestination
+ */
+export function resolveLandingAccountId(flagged, plan, accountIdByDestination) {
+  if (flagged) return flagged;
+  const noMove = plan.destinations.find((d) => /no move required/i.test(d.raw));
+  return (noMove && accountIdByDestination[noMove.key]) ?? null;
+}
+
+/**
  * What a re-import changes on a row it MATCHES, entity by entity — the one
  * statement of it. `applyImport` writes exactly these fields and no others,
  * and the preview hands this list to the operator before anything is written,
@@ -150,9 +184,10 @@ export const REIMPORT_RULES = [
   "Bills: only the amount and the frequency are updated. The due date, amount model, escalation, rolling window, seasonal factors, step changes, owner, paid-from account, notes and order are left as you set them.",
   "Income lines: the amount and the cadence are updated.",
   "Variable-cost categories: whether the category is essential is updated, and a monthly budget effective from the import date is added (or replaces one already on that date).",
-  "Allocation plans: the income variant the plan divides is updated, and its open draft is replaced by the workbook's lines. The active version — your standing orders — is never touched.",
+  "Allocation plans: the income variant the plan divides is updated, and the workbook's Save, Invest & Give lines become changes for you to review. Any changes you already had open on the plan are kept in its history, not overwritten. What's in use — your standing orders — is never touched, and an import never puts a plan in use. The workbook's cost and leftover rows aren't imported: costs come from Fixed Costs and Variable Costs, and the leftover goes with essentials to the spending account.",
+  "Spending account and leftover splits: the account on the workbook's essentials row becomes the spending account only if none is set yet and it isn't the income-landing account. The workbook's leftover rows are saved as the leftover splits only if you have none saved yet.",
   "Balances: a balance on the import date is added (or replaces one already on that date), and the account's growth rate is updated.",
-  "People, income variants, accounts and fixed-cost categories are only ever reused or created, never changed.",
+  "People, income variants and fixed-cost categories are only ever reused or created, never changed. Accounts are reused or created too; the only changes are the growth rate above and setting the spending account when none is set.",
 ];
 
 /**
@@ -232,7 +267,7 @@ export async function applyImport(db, { plan, selection, actorId }) {
       // rows were deselected — otherwise the plan has nothing to divide.
       const neededByPlan = plan.plans.some(
         (p) =>
-          p.lines.some((line) => selected.has(line.key)) &&
+          p.lines.some((line) => isMiddle(line) && selected.has(line.key)) &&
           (selection.planVariants[p.key] ?? p.variantKey) === variant.key,
       );
       if (variantLines.length === 0 && !neededByPlan) continue;
@@ -390,11 +425,11 @@ export async function applyImport(db, { plan, selection, actorId }) {
 
     // ---- allocation plans, as drafts --------------------------------------
     const existingPlans = await tx.query.allocationPlans.findMany({ where: (p, { isNull }) => isNull(p.archivedAt) });
-    /** @type {{ planKey: string, planId: string, versionId: string, versionNumber: number }[]} */
+    /** @type {{ planKey: string, planId: string, versionId: string, versionNumber: number, stashedVersion: number | null }[]} */
     const importedPlans = [];
 
     for (const sheetPlan of plan.plans) {
-      const planLines = sheetPlan.lines.filter((line) => selected.has(line.key));
+      const planLines = sheetPlan.lines.filter((line) => isMiddle(line) && selected.has(line.key));
       if (planLines.length === 0) continue;
 
       const variantKey = selection.planVariants[sheetPlan.key] ?? sheetPlan.variantKey;
@@ -408,7 +443,11 @@ export async function applyImport(db, { plan, selection, actorId }) {
       if (existing) {
         planId = existing.id;
         if (existing.incomeVariantId !== incomeVariantId) {
-          await tx.update(allocationPlans).set({ incomeVariantId }).where(eq(allocationPlans.id, planId));
+          // The same rule as changing a plan's variant on screen: it stays in
+          // use only if it was and the new income has no plan in use.
+          const [locked] = await tx.select().from(allocationPlans).where(eq(allocationPlans.id, planId)).for("update");
+          const isInUse = await staysInUseOn(tx, locked ?? existing, incomeVariantId);
+          await tx.update(allocationPlans).set({ incomeVariantId, isInUse }).where(eq(allocationPlans.id, planId));
         }
       } else {
         const inserted = await tx
@@ -418,59 +457,102 @@ export async function applyImport(db, { plan, selection, actorId }) {
         planId = mustAt(inserted, 0, "created allocation plan").id;
       }
 
-      // Reuse the plan's open draft if it has one — the unique index allows
-      // exactly one, and two people share a draft rather than forking it.
+      // An open draft is the household's own work, so it is set aside rather
+      // than overwritten: the plan's history keeps it (or drops it when it was
+      // never edited). The unique index allows one open draft, so this has to
+      // happen before the new one is inserted.
       const draft = await tx.query.allocationVersions.findFirst({
         where: (v, { and: andCol, eq: eqCol }) => andCol(eqCol(v.planId, planId), eqCol(v.status, "draft")),
       });
+      const stashed = draft ? await discardDraft(tx, draft) : null;
+      // After the discard, and counting discarded versions: numbers are never reused.
       const newest = await tx.query.allocationVersions.findFirst({
         where: (v, { eq: eqCol }) => eqCol(v.planId, planId),
         orderBy: (v, { desc }) => [desc(v.version)],
       });
 
-      let versionId;
-      let versionNumber;
-      if (draft) {
-        versionId = draft.id;
-        versionNumber = draft.version;
-        await tx.delete(allocationLines).where(eq(allocationLines.versionId, versionId));
-        await tx
-          .update(allocationVersions)
-          .set({ note: `Imported from ${plan.fileName}` })
-          .where(eq(allocationVersions.id, versionId));
-      } else {
-        const inserted = await tx
-          .insert(allocationVersions)
-          .values({
-            planId,
-            version: (newest?.version ?? 0) + 1,
-            status: "draft",
-            note: `Imported from ${plan.fileName}`,
-            createdBy: actorId,
-          })
-          .returning();
-        const created = mustAt(inserted, 0, "created draft version");
-        versionId = created.id;
-        versionNumber = created.version;
-      }
+      const inserted = await tx
+        .insert(allocationVersions)
+        .values({
+          planId,
+          version: (newest?.version ?? 0) + 1,
+          status: "draft",
+          note: `Imported from ${plan.fileName}`,
+          createdBy: actorId,
+        })
+        .returning();
+      const created = mustAt(inserted, 0, "created draft version");
+      const versionId = created.id;
+      const versionNumber = created.version;
 
       await tx.insert(allocationLines).values(
         planLines.map((line, index) => ({
           versionId,
-          stage: line.stage,
+          stage: 2,
           label: line.label,
           basis: /** @type {AllocationLine["basis"]} */ (line.basis),
-          // The two injected bases take their amount from the fixed-cost and
-          // variable-essentials totals; storing a value would be storing a
-          // number that does nothing.
-          value: line.basis === "from_fixed_costs" || line.basis === "from_variable_essentials" ? null : line.value,
+          value: line.value,
           goalPct: line.goalPct,
           accountId: mustGetDestination(accountIdByDestination, line.destinationKey),
           sortOrder: index,
         })),
       );
 
-      importedPlans.push({ planKey: sheetPlan.key, planId, versionId, versionNumber });
+      importedPlans.push({
+        planKey: sheetPlan.key,
+        planId,
+        versionId,
+        versionNumber,
+        stashedVersion: stashed ? stashed.version : null,
+      });
+    }
+
+    // ---- spending account and leftover splits -----------------------------
+    // The workbook says where essentials went; that account becomes the
+    // spending account, but only if the household hasn't chosen one and it
+    // isn't the account the pay lands in (then essentials never left it).
+    /** @type {{ id: string, name: string } | null} */
+    let spendingAccountSet = null;
+    const selectedPlanLines = plan.plans.flatMap((p) => p.lines).filter((line) => selected.has(line.key));
+    const essentialsRow = selectedPlanLines.find(
+      (line) => line.basis === "from_variable_essentials" && line.destinationKey && accountIdByDestination.has(line.destinationKey),
+    );
+    const hasSpending = existingAccounts.some((a) => a.isSpending && a.archivedAt === null);
+    if (essentialsRow?.destinationKey && !hasSpending) {
+      const candidateId = accountIdByDestination.get(essentialsRow.destinationKey);
+      const landingId = resolveLandingAccountId(
+        existingAccounts.find((a) => a.isIncomeLanding)?.id ?? null,
+        plan,
+        Object.fromEntries(accountIdByDestination),
+      );
+      const candidate = existingAccounts.find((a) => a.id === candidateId);
+      if (candidate && candidate.id !== landingId) {
+        await tx.update(accountsTable).set({ isSpending: true }).where(eq(accountsTable.id, candidate.id));
+        candidate.isSpending = true;
+        spendingAccountSet = { id: candidate.id, name: candidate.name };
+      }
+    }
+
+    // The leftover rows, in the order the workbook lists them, as the notional
+    // splits. Taken from the first plan sheet that has any, and only when the
+    // household has no splits saved: an existing setting is never overwritten.
+    const splitRows = plan.plans
+      .map((p) => p.lines.filter((l) => l.stage === 3 && selected.has(l.key) && l.basis === "pct_of_remaining" && (l.value ?? 0) > 0))
+      .find((rows) => rows.length > 0);
+    let leftoverSplitsSaved = 0;
+    if (splitRows) {
+      const splits = splitRows
+        .map((l) => ({ label: l.label.trim().slice(0, 80), share: Math.min(l.value ?? 0, 100) }))
+        .filter((split) => leftoverSplitSchema.safeParse(split).success)
+        .slice(0, 12);
+      if (splits.length > 0) {
+        const written = await tx
+          .insert(settings)
+          .values({ key: "leftoverSplits", value: splits })
+          .onConflictDoNothing({ target: settings.key })
+          .returning({ key: settings.key });
+        leftoverSplitsSaved = written.length > 0 ? splits.length : 0;
+      }
     }
 
     // ---- balances and growth rates ----------------------------------------
@@ -518,6 +600,8 @@ export async function applyImport(db, { plan, selection, actorId }) {
         accountsCreated: createdAccountNames.length,
       },
       createdAccountNames,
+      spendingAccountSet,
+      leftoverSplitsSaved,
       // Kept out of `counts`, which the summary screen renders entry by entry:
       // this one is for the next-steps text, not a figure of its own.
       createdBillCount,
@@ -537,7 +621,7 @@ export async function applyImport(db, { plan, selection, actorId }) {
  *
  * `amount` and `budget` are cents; `frequency`, `cadence` and `budgetCadence`
  * are cadence values; `incomeVariant` is a variant name; `draft` is the
- * replaced draft's version number (`to` is null).
+ * version number of the open draft that gets set aside (`to` is null).
  */
 
 /**
@@ -675,6 +759,8 @@ export async function describeReimport(db, plan) {
   }
 
   for (const sheetPlan of plan.plans) {
+    // A sheet with no middle rows writes nothing, so it overwrites nothing.
+    if (!sheetPlan.lines.some(isMiddle)) continue;
     const match = plans.find((p) => sameName(p.name, sheetPlan.name));
     if (!match) continue;
     /** @type {ReimportChange[]} */
@@ -694,10 +780,12 @@ export async function describeReimport(db, plan) {
     const draft = drafts.find((d) => d.planId === match.id);
     if (draft) {
       changes.push({ field: "draft", from: draft.version, to: null });
-      parts.push(`its open draft (v${draft.version}) is replaced by the workbook's lines, losing any unapplied edits in it`);
+      parts.push(
+        `its open changes (v${draft.version}) are kept in the plan's history, and the workbook's lines become its new changes to review`,
+      );
     }
     record(
-      { rowKeys: sheetPlan.lines.map((line) => line.key), kind: "plan", name: `${sheetPlan.name} plan`, changes },
+      { rowKeys: sheetPlan.lines.filter(isMiddle).map((line) => line.key), kind: "plan", name: `${sheetPlan.name} plan`, changes },
       parts,
     );
   }
@@ -740,12 +828,20 @@ function mustGetDestination(map, key) {
  * was monthly. The household's primary schedule is the next choice and
  * monthly the last; `cadence.source` says which was used.
  *
+ * The app side is what the app will compute from now on, built the way it
+ * builds it: the plan's middle lines (the only ones stored) go through the
+ * engine's `composeAllocationLines`, which adds fixed costs, essentials and
+ * leftover. So the workbook's own cost and leftover rows are compared against
+ * the app's, not copied into it, and a spending account that isn't set shows
+ * up as leftover and essentials staying in the landing account.
+ *
  * @param {{
  *   plan: ImportPlan,
  *   selection: ImportSelection,
  *   accountIdByDestination: Record<string, string>,
  *   accountNameById: Record<string, string>,
  *   incomeLandingAccountId: string | null,
+ *   spendingAccountId: string | null,
  *   householdPayCadence: Cadence | null,
  * }} args
  */
@@ -755,6 +851,7 @@ export function reconcileImport({
   accountIdByDestination,
   accountNameById,
   incomeLandingAccountId,
+  spendingAccountId,
   householdPayCadence,
 }) {
   const selected = new Set(selection.selected);
@@ -813,7 +910,7 @@ export function reconcileImport({
   });
 
   const plans = plan.plans.flatMap((sheetPlan) => {
-    const lines = sheetPlan.lines.filter((l) => selected.has(l.key));
+    const lines = sheetPlan.lines.filter((l) => isMiddle(l) && selected.has(l.key));
     if (lines.length === 0) return [];
 
     const variantKey = selection.planVariants[sheetPlan.key] ?? sheetPlan.variantKey;
@@ -826,19 +923,26 @@ export function reconcileImport({
     const grossPerMonthCents = equivalent(grossPerPayCents, payCadence, "monthly");
 
     /** @type {AllocationLine[]} */
-    const engineLines = lines.map((line) => ({
+    const middleLines = lines.map((line) => ({
       id: line.key,
-      stage: line.stage,
-      // The workbook's own Subtotal/Remaining rows are what the stages come
-      // from, and stages 1/2/3 are the three named sections — so an import
-      // lands in Bills & Essentials, Save Invest & Give and Leftover with no
-      // heading to invent (`ALLOCATION_SECTIONS` in packages/engine).
+      stage: 2,
       label: line.label,
       basis: /** @type {AllocationLine["basis"]} */ (line.basis),
-      value: line.basis === "from_fixed_costs" || line.basis === "from_variable_essentials" ? null : line.value,
+      value: line.value,
       goalPct: line.goalPct,
       accountId: (line.destinationKey && accountIdByDestination[line.destinationKey]) || line.destination,
     }));
+
+    // An empty string matches no account — the honest answer when nothing is
+    // flagged as income landing yet: every transfer really is a move until the
+    // operator says which one is not. Not a cast, because a cast here would
+    // let a genuinely wrong id through silently.
+    const landingId = incomeLandingAccountId ?? "";
+    const engineLines = composeAllocationLines({
+      middleLines,
+      incomeLandingAccountId: landingId,
+      spendingAccountId,
+    });
 
     const result = computeAllocation({
       grossPerMonthCents,
@@ -846,18 +950,26 @@ export function reconcileImport({
       fixedTotalPerMonthCents: fixedPerMonthCents,
       variableEssentialsPerMonthCents: essentialsPerMonthCents,
       variableNonEssentialPerMonthCents: nonEssentialPerMonthCents,
-      // The engine marks a transfer as a no-op by matching its destination
-      // against this id. An empty string matches no account — which is the
-      // honest answer when nothing is flagged as income landing yet: every
-      // transfer really is a move until the operator says which one is not.
-      // Not a cast, because a cast here would let a genuinely wrong id
-      // through silently.
-      incomeLandingAccountId: incomeLandingAccountId ?? "",
+      incomeLandingAccountId: landingId,
       lines: engineLines,
     });
 
+    // The workbook's words for each destination, per app line: a middle line
+    // has its own row, and the three lines the app builds stand for the
+    // workbook's cost rows and leftover rows.
+    /** @type {Map<string, string[]>} */
+    const destinationsByLineId = new Map(
+      lines.flatMap((line) => (line.destination ? [[line.key, [line.destination]]] : [])),
+    );
+    /** @param {(line: (typeof sheetPlan.lines)[number]) => boolean} test */
+    const rawDestinations = (test) => [
+      ...new Set(sheetPlan.lines.filter((l) => test(l) && l.destination).map((l) => l.destination)),
+    ];
+    destinationsByLineId.set(HOUSEHOLD_LINE_IDS.fixed, rawDestinations((l) => l.basis === "from_fixed_costs"));
+    destinationsByLineId.set(HOUSEHOLD_LINE_IDS.essentials, rawDestinations((l) => l.basis === "from_variable_essentials"));
+    destinationsByLineId.set(HOUSEHOLD_LINE_IDS.leftover, rawDestinations((l) => l.stage === 3));
+
     const importedTotalPerPayCents = result.transfers.reduce((sum, t) => sum + t.perPayCents, 0);
-    const destinationByLineKey = new Map(lines.map((line) => [line.key, line.destination]));
 
     return [
       {
@@ -881,14 +993,7 @@ export function reconcileImport({
           accountName: nameOf(t.accountId),
           // Every destination the workbook wrote for the lines that land here,
           // in its own words ("to ubank (House)").
-          destinations: [
-            ...new Set(
-              t.lineIds.flatMap((id) => {
-                const raw = destinationByLineKey.get(id);
-                return raw ? [raw] : [];
-              }),
-            ),
-          ],
+          destinations: [...new Set(t.lineIds.flatMap((id) => destinationsByLineId.get(id) ?? []))],
           perPayCents: t.perPayCents,
           isNoOp: t.isNoOp,
         })),
@@ -936,11 +1041,22 @@ export function reconcileImport({
  * it survives the operator leaving this page. The commit response carries it
  * too, and the last line here says where it lives.
  *
- * @param {{ importedPlans: { versionNumber: number }[], incomeLandingAccountId: string | null, hasPrimaryPaySchedule: boolean, createdAccountNames: string[], createdBillCount: number, anchorDate: string }} args
+ * @param {{
+ *   importedPlans: { versionNumber: number, stashedVersion: number | null }[],
+ *   incomeLandingAccountId: string | null,
+ *   spendingAccount: { id: string | null, name: string | null, setByImport: boolean },
+ *   leftoverSplitsSaved: number,
+ *   hasPrimaryPaySchedule: boolean,
+ *   createdAccountNames: string[],
+ *   createdBillCount: number,
+ *   anchorDate: string,
+ * }} args
  */
 export function importNextSteps({
   importedPlans,
   incomeLandingAccountId,
+  spendingAccount,
+  leftoverSplitsSaved,
   hasPrimaryPaySchedule,
   createdAccountNames,
   createdBillCount,
@@ -950,8 +1066,30 @@ export function importNextSteps({
   const steps = [];
   if (importedPlans.length > 0) {
     steps.push(
-      `${importedPlans.length} allocation plan${importedPlans.length === 1 ? "" : "s"} imported as a DRAFT. ` +
-        "Nothing is active until you apply it on Allocation — the app never sets your standing orders for you.",
+      `${importedPlans.length} allocation plan${importedPlans.length === 1 ? "" : "s"} imported, with the Save, Invest & Give lines only and not in use yet. ` +
+        "Nothing is in use until you choose Use on Allocation — the app never sets your standing orders for you.",
+    );
+    const stashed = importedPlans.filter((p) => p.stashedVersion !== null).length;
+    if (stashed > 0) {
+      steps.push(
+        `${stashed} plan${stashed === 1 ? " had" : "s had"} changes open. They are kept in the plan's history on Allocation, and you can restore them from there.`,
+      );
+    }
+  }
+  if (spendingAccount.setByImport && spendingAccount.name) {
+    steps.push(
+      `"${spendingAccount.name}" is now the spending account, because the workbook sent essentials there. ` +
+        "Essentials and the leftover go to it. Change it on Accounts if that is wrong.",
+    );
+  } else if (!spendingAccount.id) {
+    steps.push(
+      "No account is flagged as the spending account. Mark the one essentials and the leftover go to on Accounts; " +
+        "until then they stay in the income-landing account.",
+    );
+  }
+  if (leftoverSplitsSaved > 0) {
+    steps.push(
+      `${leftoverSplitsSaved} leftover split${leftoverSplitsSaved === 1 ? " was" : "s were"} saved from the workbook. They are only a guide to what the leftover is for; no money moves because of them.`,
     );
   }
   if (!incomeLandingAccountId) {

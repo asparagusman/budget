@@ -1,11 +1,11 @@
-import { mustAt, projectPaydays } from "@budget/engine";
+import { mustAt, projectPaydaysAcross } from "@budget/engine";
 import { listVariableActualsQuerySchema, upsertVariableActualsSchema, variableActuals } from "@budget/schema";
 import { zValidator } from "@hono/zod-validator";
 import { and, eq } from "drizzle-orm";
 import { Hono } from "hono";
 import { getUserId } from "../lib/app-env.js";
 import { writeAuditLog } from "../lib/audit.js";
-import { getPrimaryPaySchedule } from "../lib/income.js";
+import { loadPaySegments } from "../lib/income.js";
 import { handleValidation } from "../lib/validation.js";
 
 /**
@@ -34,22 +34,23 @@ export function createVariableActualsRoutes({ db }) {
 
   return app
     // Stored rows in `[from, to)`, each flagged `isOrphanCycle: true` when
-    // its `cycleStart` no longer lands on a payday under the *current*
-    // primary pay schedule — never dropped or remapped, only flagged
-    // (phases/07-variable-costs.md "Schema"). With no primary schedule set
-    // at all, nothing can be an orphan yet.
+    // its `cycleStart` no longer lands on a payday under the household's
+    // pay schedules as they stand (the primary, or a variant's own while it
+    // runs) — never dropped or remapped, only flagged
+    // (phases/07-variable-costs.md "Schema"). With no pay schedule at all,
+    // nothing can be an orphan yet.
     .get("/", zValidator("query", listVariableActualsQuerySchema, handleValidation), async (c) => {
       const { from, to } = c.req.valid("query");
       const rows = await db.query.variableActuals.findMany();
       const inWindow = rows.filter((r) => r.cycleStart >= from && r.cycleStart < to);
 
-      const primary = await getPrimaryPaySchedule(db);
-      const validCycleStarts = new Set(primary ? projectPaydays(primary, { from, to }) : []);
+      const segments = await loadPaySegments(db);
+      const validCycleStarts = new Set(projectPaydaysAcross(segments, { from, to }));
 
       return c.json({
         variableActuals: inWindow.map((r) => ({
           ...r,
-          isOrphanCycle: primary ? !validCycleStarts.has(r.cycleStart) : false,
+          isOrphanCycle: segments.length > 0 ? !validCycleStarts.has(r.cycleStart) : false,
         })),
       });
     })

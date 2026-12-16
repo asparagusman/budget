@@ -2,7 +2,7 @@ import { fileURLToPath } from "node:url";
 import { config as loadEnv } from "dotenv";
 import { createDb } from "./client.js";
 import { accounts } from "./tables/accounts.js";
-import { allocationLines, allocationPlans, allocationStageGoals, allocationVersions } from "./tables/allocation.js";
+import { allocationLines, allocationPlans, allocationVersions } from "./tables/allocation.js";
 import { balanceSnapshots } from "./tables/balance-snapshots.js";
 import { goals } from "./tables/goals.js";
 import { bills } from "./tables/bills.js";
@@ -75,7 +75,8 @@ const exampleAccounts = [
     isIncomeLanding: true,
     sortOrder: 0,
   },
-  { id: EXAMPLE_ACCOUNT_IDS[1], name: "2UP", type: "transaction", institution: "Up", sortOrder: 1 },
+  // The spending account: essentials and the leftover go here.
+  { id: EXAMPLE_ACCOUNT_IDS[1], name: "2UP", type: "transaction", institution: "Up", isSpending: true, sortOrder: 1 },
   // Growth rates are stored ANNUALLY (0.050325 = 5.0325% p.a.) and converted
   // to a per-period rate by the engine's `periodRate` — the spreadsheet held
   // them monthly and formatted them as `0%`, so the rate was invisible
@@ -245,6 +246,7 @@ const exampleAllocationPlans = EXAMPLE_VARIANT_IDS.map((variantId, i) => ({
   id: EXAMPLE_ALLOCATION_PLAN_IDS[i],
   name: exampleIncomeVariants[i]?.name ?? "Plan",
   incomeVariantId: variantId,
+  isInUse: true,
 }));
 
 // A fixed timestamp rather than `new Date()`: these rows are upserted on
@@ -275,6 +277,11 @@ const exampleAllocationVersions = EXAMPLE_ALLOCATION_PLAN_IDS.map((planId, i) =>
 //
 // `value` means a different thing per basis (see tables/allocation.js): a
 // percentage for the two `pct_*` bases, ignored for the two `from_*` ones.
+//
+// Only the stage 2 rows are stored. The stage 1 and stage 3 rows document the
+// workbook the figures came from (and what the household settings below are
+// seeded from: essentials go to the spending account, the 50/50 prize pool is
+// the leftover split).
 /** @type {{ label: string, stage: number, basis: (typeof allocationLines.$inferInsert)["basis"], value: number | null, goalPct: number | null, accountIndex: number }[]} */
 const EXAMPLE_ALLOCATION_LINE_SHAPE = [
   // Stage 1 — the two totals the operator never types by hand: they come
@@ -330,40 +337,44 @@ const exampleAllocationLines = EXAMPLE_ALLOCATION_VERSION_IDS.flatMap((versionId
           ...EXAMPLE_ALLOCATION_LINE_SHAPE.slice(STAGE_2_LINE_COUNT),
         ]
       : EXAMPLE_ALLOCATION_LINE_SHAPE;
-  return shape.map((line, lineIndex) => ({
-    // 1001, 1002, … — a flat sequence, 20 ids reserved per plan, formatted
-    // into the same uuid shape as the id blocks above.
-    id: `00000000-0000-4000-8000-${String(1001 + planIndex * 20 + lineIndex).padStart(12, "0")}`,
-    versionId,
-    stage: line.stage,
-    label: line.label,
-    basis: line.basis,
-    value: line.value,
-    goalPct: line.goalPct,
-    accountId: EXAMPLE_ACCOUNT_IDS[line.accountIndex] ?? EXAMPLE_ACCOUNT_IDS[0],
-    sortOrder: lineIndex,
-  }));
+  return (
+    shape
+      // A plan stores its middle section only: the cost and leftover rows in
+      // the shape above are what the app builds itself on every compute. The
+      // id comes from the position in the full shape so a line keeps the id
+      // an earlier `--example` run gave it.
+      .map((line, shapeIndex) => ({ line, shapeIndex }))
+      .filter(({ line }) => line.stage === 2)
+      .map(({ line, shapeIndex }, middleIndex) => ({
+        // 1001, 1002, … — a flat sequence, 20 ids reserved per plan, formatted
+        // into the same uuid shape as the id blocks above.
+        id: `00000000-0000-4000-8000-${String(1001 + planIndex * 20 + shapeIndex).padStart(12, "0")}`,
+        versionId,
+        stage: line.stage,
+        label: line.label,
+        basis: line.basis,
+        value: line.value,
+        goalPct: line.goalPct,
+        accountId: EXAMPLE_ACCOUNT_IDS[line.accountIndex] ?? EXAMPLE_ACCOUNT_IDS[0],
+        sortOrder: middleIndex,
+      }))
+  );
 });
-// The two Goal % cells the workbook carries on its Running Totals rows, which
-// no per-line goal can express: 50% on section A's Subtotal, and the 10% the
-// sheet writes against section B's *Remaining* row — which is section C's
-// subtotal, because C's two lines split 100% of what B leaves. Section B has
-// no goal of its own; the sheet leaves that cell blank and its own lines sum
-// to 40%, so the seeded data exercises all three `goalSource` states at once.
-/** @type {(typeof allocationStageGoals.$inferInsert)[]} */
-const exampleAllocationStageGoals = EXAMPLE_ALLOCATION_VERSION_IDS.flatMap((versionId, planIndex) =>
-  [
-    { stage: 1, goalPct: 50 },
-    { stage: 3, goalPct: 10 },
-  ].map((goal, goalIndex) => ({
-    // 1901, 1902, … — two ids reserved per plan, in the same uuid shape as
-    // the blocks above.
-    id: `00000000-0000-4000-8000-${String(1901 + planIndex * 2 + goalIndex).padStart(12, "0")}`,
-    versionId,
-    stage: goal.stage,
-    goalPct: goal.goalPct,
-  })),
-);
+// The workbook's two Goal % cells (50% on costs, 10% on what is left) and the
+// 50/50 prize pool are household settings now, not rows on each version. Seeded
+// only when missing, like the other settings.
+/** @type {(typeof settings.$inferInsert)[]} */
+const exampleAllocationSettings = [
+  { key: "costsGoalPct", value: 50 },
+  { key: "leftoverGoalPct", value: 10 },
+  {
+    key: "leftoverSplits",
+    value: [
+      { label: "Eating Out", share: 50 },
+      { label: "Personal Prize", share: 50 },
+    ],
+  },
+];
 
 // The fortnightly transfer figures in phases/08-allocation.md's "Example
 // data" table assume a FORTNIGHTLY primary pay schedule. None is seeded — a
@@ -562,11 +573,8 @@ async function seed(databaseUrl) {
       await db.insert(allocationLines).values(row).onConflictDoUpdate({ target: allocationLines.id, set: row });
       count++;
     }
-    for (const row of exampleAllocationStageGoals) {
-      await db
-        .insert(allocationStageGoals)
-        .values(row)
-        .onConflictDoUpdate({ target: allocationStageGoals.id, set: row });
+    for (const row of exampleAllocationSettings) {
+      await db.insert(settings).values(row).onConflictDoNothing({ target: settings.key });
       count++;
     }
     for (const row of exampleBalances) {
@@ -595,7 +603,6 @@ async function seed(databaseUrl) {
       allocationPlans: EXAMPLE_ALLOCATION_PLAN_IDS,
       allocationVersions: EXAMPLE_ALLOCATION_VERSION_IDS,
       allocationLines: exampleAllocationLines.map((l) => l.id),
-      allocationStageGoals: exampleAllocationStageGoals.map((g) => g.id),
       balanceSnapshots: EXAMPLE_BALANCE_IDS,
       goals: EXAMPLE_GOAL_IDS,
     };

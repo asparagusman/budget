@@ -2,7 +2,7 @@ import { mustAt } from "@budget/engine";
 import { variableCostsCyclesQuerySchema, variableCostsSummaryQuerySchema } from "@budget/schema";
 import { zValidator } from "@hono/zod-validator";
 import { Hono } from "hono";
-import { getPrimaryPaySchedule } from "../lib/income.js";
+import { loadPaySegments } from "../lib/income.js";
 import { todayIso } from "../lib/dates.js";
 import { buildCycleScaffold, loadActiveVariableCategories, summarizeVariableCosts } from "../lib/variable-costs.js";
 import { handleValidation } from "../lib/validation.js";
@@ -30,8 +30,8 @@ export function createVariableCostsRoutes({ db }) {
     .get("/cycles", zValidator("query", variableCostsCyclesQuerySchema, handleValidation), async (c) => {
       const { periods, on } = c.req.valid("query");
 
-      const primary = await getPrimaryPaySchedule(db);
-      if (!primary) {
+      const segments = await loadPaySegments(db);
+      if (segments.length === 0) {
         return c.json(
           { error: { code: "no_primary_schedule", message: "Set a primary pay schedule first." } },
           400,
@@ -39,7 +39,7 @@ export function createVariableCostsRoutes({ db }) {
       }
 
       const categories = await loadActiveVariableCategories(db);
-      const bounds = buildCycleScaffold(primary, on ?? todayIso(), periods);
+      const bounds = buildCycleScaffold(segments, on ?? todayIso(), periods);
 
       const newest = mustAt(bounds, 0, "current cycle bound");
       const earliest = mustAt(bounds, bounds.length - 1, "earliest cycle bound");

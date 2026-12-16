@@ -56,8 +56,8 @@ import { ScrollArea } from "@/components/scroll-area.jsx";
 
 /** @import { Cents } from "@budget/engine" */
 /** @typedef {{ amountCents: Cents, asAt: string }} LatestBalance */
-/** @typedef {{ id: string, name: string, type: (typeof ACCOUNT_TYPES)[number], institution: string | null, isIncomeLanding: boolean, annualGrowthRate: number | null, sortOrder: number, latestBalance: LatestBalance | null }} Account */
-/** @typedef {{ name: string, type: (typeof ACCOUNT_TYPES)[number], institution: string | null, isIncomeLanding: boolean, annualGrowthRate: number | null }} AccountFormData */
+/** @typedef {{ id: string, name: string, type: (typeof ACCOUNT_TYPES)[number], institution: string | null, isIncomeLanding: boolean, isSpending: boolean, annualGrowthRate: number | null, sortOrder: number, latestBalance: LatestBalance | null }} Account */
+/** @typedef {{ name: string, type: (typeof ACCOUNT_TYPES)[number], institution: string | null, isIncomeLanding: boolean, isSpending: boolean, annualGrowthRate: number | null }} AccountFormData */
 
 // An account with a balance older than this is flagged rather than trusted
 // (phases/04-accounts-people.md "/accounts" header stat tile).
@@ -81,6 +81,7 @@ function AccountFormDialog({ open, onOpenChange, account, submitting, onSubmit }
   const [type, setType] = useState(/** @type {(typeof ACCOUNT_TYPES)[number]} */ ("transaction"));
   const [institution, setInstitution] = useState("");
   const [isIncomeLanding, setIsIncomeLanding] = useState(false);
+  const [isSpending, setIsSpending] = useState(false);
   const [growthRatePct, setGrowthRatePct] = useState(/** @type {number | null} */ (null));
   const [error, setError] = useState(/** @type {string | null} */ (null));
 
@@ -90,6 +91,7 @@ function AccountFormDialog({ open, onOpenChange, account, submitting, onSubmit }
     setType(account?.type ?? "transaction");
     setInstitution(account?.institution ?? "");
     setIsIncomeLanding(account?.isIncomeLanding ?? false);
+    setIsSpending(account?.isSpending ?? false);
     setGrowthRatePct(account?.annualGrowthRate != null ? roundTo(account.annualGrowthRate * 100, 4) : null);
     setError(null);
   }, [open, account]);
@@ -107,6 +109,7 @@ function AccountFormDialog({ open, onOpenChange, account, submitting, onSubmit }
       type,
       institution: institution.trim() || null,
       isIncomeLanding,
+      isSpending,
       annualGrowthRate: type === "external" || growthRatePct === null ? null : roundTo(growthRatePct / 100, 6),
     };
     try {
@@ -171,9 +174,16 @@ function AccountFormDialog({ open, onOpenChange, account, submitting, onSubmit }
           <FieldRow
             label="Income-landing account"
             htmlFor="account-income-landing"
-            hint="The one account salary lands in and fixed bills are debited from. Only one may be set."
+            hint="Where your pay arrives and bills are paid from. Only one account can be this."
           >
             <Switch id="account-income-landing" checked={isIncomeLanding} onCheckedChange={setIsIncomeLanding} />
+          </FieldRow>
+          <FieldRow
+            label="Spending account"
+            htmlFor="account-spending"
+            hint="Where essentials and what's left over are sent. Only one account can be this, and not the income-landing one."
+          >
+            <Switch id="account-spending" checked={isSpending} onCheckedChange={setIsSpending} />
           </FieldRow>
           {error ? <InlineError>{error}</InlineError> : null}
           <DialogFooter>
@@ -594,7 +604,7 @@ function AccountDetailSheet({ account, accountColors, onOpenChange, onQuickUpdat
  * @param {import("@tanstack/react-query").QueryClient} queryClient
  */
 function invalidateAccountFigures(queryClient) {
-  for (const queryKey of [["accounts"], ["account-balances"], ["goals"], ["projections"], ["net-worth"], ["dashboard"]]) {
+  for (const queryKey of [["accounts"], ["account-balances"], ["goals"], ["projections"], ["net-worth"], ["dashboard"], ["allocation-preview"], ["house"]]) {
     queryClient.invalidateQueries({ queryKey });
   }
 }
@@ -646,8 +656,8 @@ export function AccountsPage() {
       return res.json();
     },
     onSuccess: () => {
-      // A growth rate or income-landing change moves projections and goals
-      // too, not only this list.
+      // A growth rate, income-landing or spending change moves projections, transfers
+      // and goals too, not only this list.
       invalidateAccountFigures(queryClient);
       toast.success("Account updated.");
     },
@@ -670,7 +680,13 @@ export function AccountsPage() {
   async function confirmArchive(account) {
     const ok = await confirm({
       title: `Archive ${account.name}?`,
-      description: "It stops appearing in lists and allocation destinations. Its balance history is kept.",
+      description: `It stops appearing in lists and allocation destinations. Its balance history is kept.${
+        account.isIncomeLanding
+          ? " Your pay lands in this account, so no transfers can be worked out until you mark another one."
+          : account.isSpending
+            ? " It is your spending account, so the essentials and what's left over stay where your pay lands until you mark another one."
+            : ""
+      }`,
       confirmLabel: "Archive",
     });
     if (ok) archiveMutation.mutate(account.id);
@@ -871,6 +887,7 @@ export function AccountsPage() {
                               {account.name}
                             </button>
                             {account.isIncomeLanding ? <Badge variant="secondary">Income landing</Badge> : null}
+                            {account.isSpending ? <Badge variant="secondary">Spending</Badge> : null}
                           </span>
                         </td>
                         <td className="truncate px-4 py-3 text-text-muted">{account.institution ?? "—"}</td>

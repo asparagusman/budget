@@ -1,4 +1,4 @@
-import { addDaysIso } from "@budget/engine";
+import { HOUSEHOLD_LINE_IDS, addDaysIso } from "@budget/engine";
 import { billStepChanges, bills } from "@budget/schema";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createReadApp, get } from "../test/app.js";
@@ -73,11 +73,11 @@ describe("/fixed-costs/balance-curve", () => {
     const to = addDaysIso(ON, 365);
     const curve = await get(app, `/fixed-costs/balance-curve?from=${ON}&to=${to}`);
     const computed = await get(app, `/allocation/compute?versionId=${HOUSEHOLD_IDS.activeVersion}&on=${ON}`);
-    const line = await db.query.allocationLines.findFirst({
-      where: (l, { and: andCol, eq: eqCol }) =>
-        andCol(eqCol(l.versionId, HOUSEHOLD_IDS.activeVersion), eqCol(l.basis, "from_fixed_costs")),
-    });
-    const transferred = computed.result.lines.find((/** @type {any} */ r) => r.lineId === line?.id);
+    // The fixed-costs line is built on every compute (stored stage 1 rows are
+    // ignored), so it is found by its household id, not by a row.
+    const transferred = computed.result.lines.find(
+      (/** @type {any} */ r) => r.lineId === HOUSEHOLD_LINE_IDS.fixed,
+    );
 
     expect(curve.contributionPerPayCents).toBe(transferred.perPayCents);
 

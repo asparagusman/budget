@@ -112,3 +112,109 @@ export function transferRows(plan) {
 
   return [...rows, ...unmapped];
 }
+
+// What each row of a workbook plan sheet becomes. Only the middle section
+// (stage 2, Save, Invest & Give) is stored as plan lines. The cost rows
+// (stage 1) and leftover rows (stage 3) are built by the app on every
+// calculation, so they are never written; two of them still have one effect
+// each, below.
+
+/**
+ * @typedef {{
+ *   key: string,
+ *   stage: number,
+ *   basis: string,
+ *   value?: number | null,
+ *   destinationKey: string | null,
+ * }} ReviewPlanLine
+ */
+
+/**
+ * @param {{ stage: number }} line
+ * @returns {boolean} true when the row is imported as a plan line
+ */
+export function isPlanLine(line) {
+  return line.stage === 2;
+}
+
+/**
+ * The essentials row. Not a plan line, but its destination is the account
+ * essentials are sent to, so it picks the spending account when none is set.
+ *
+ * @param {{ stage: number, basis: string }} line
+ */
+export function isEssentialsRow(line) {
+  return line.stage !== 2 && line.basis === "from_variable_essentials";
+}
+
+/**
+ * A leftover row the import saves as a leftover split: a share of what's left.
+ *
+ * @param {{ stage: number, basis: string, value?: number | null }} line
+ */
+export function isLeftoverSplitRow(line) {
+  return line.stage === 3 && line.basis === "pct_of_remaining" && (line.value ?? 0) > 0;
+}
+
+/**
+ * Splits a sheet's rows by what the import does with them.
+ *
+ * @template {{ stage: number, basis: string, value?: number | null }} T
+ * @param {T[]} lines
+ * @returns {{ planLines: T[], essentials: T[], leftoverSplits: T[], ignored: T[] }}
+ */
+export function groupPlanRows(lines) {
+  return {
+    planLines: lines.filter(isPlanLine),
+    essentials: lines.filter(isEssentialsRow),
+    leftoverSplits: lines.filter(isLeftoverSplitRow),
+    ignored: lines.filter((l) => !isPlanLine(l) && !isEssentialsRow(l) && !isLeftoverSplitRow(l)),
+  };
+}
+
+/**
+ * The destinations the operator has to map before importing, and the one
+ * that is optional. A destination is required only when a ticked plan line
+ * (or a ticked balance) sends money there; a destination that only cost or
+ * leftover rows use needs nothing. The essentials row's destination is
+ * optional: mapping it lets the import set the spending account.
+ *
+ * @param {{
+ *   plans: { lines: ReviewPlanLine[] }[],
+ *   balances: { key: string, destinationKey: string }[],
+ * }} preview
+ * @param {ReadonlySet<string>} selected
+ * @returns {{ required: Set<string>, optional: Set<string> }}
+ */
+export function destinationNeeds(preview, selected) {
+  /** @type {Set<string>} */
+  const required = new Set();
+  /** @type {Set<string>} */
+  const optional = new Set();
+  for (const plan of preview.plans) {
+    for (const line of plan.lines) {
+      if (!selected.has(line.key) || !line.destinationKey) continue;
+      if (isPlanLine(line)) required.add(line.destinationKey);
+      else if (isEssentialsRow(line)) optional.add(line.destinationKey);
+    }
+  }
+  for (const balance of preview.balances) {
+    if (selected.has(balance.key)) required.add(balance.destinationKey);
+  }
+  for (const key of required) optional.delete(key);
+  return { required, optional };
+}
+
+/**
+ * How many ticked rows become records. Cost and leftover rows are ticked so
+ * their one effect can happen, but they aren't plan lines and aren't counted.
+ *
+ * @param {{ plans: { lines: { key: string, stage: number }[] }[] }} preview
+ * @param {ReadonlySet<string>} selected
+ */
+export function importedRowCount(preview, selected) {
+  const notPlanLines = new Set(preview.plans.flatMap((p) => p.lines.filter((l) => !isPlanLine(l)).map((l) => l.key)));
+  let count = 0;
+  for (const key of selected) if (!notPlanLines.has(key)) count++;
+  return count;
+}

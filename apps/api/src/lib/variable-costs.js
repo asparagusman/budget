@@ -1,7 +1,7 @@
-import { addDaysIso, equivalent, resolveCycle, resolveVariableBudget, trailingAverageCents } from "@budget/engine";
-import { getPrimaryPaySchedule } from "./income.js";
+import { addDaysIso, equivalent, resolveCycleAcross, resolveVariableBudget, trailingAverageCents } from "@budget/engine";
+import { payScheduleOn } from "./income.js";
 
-/** @import { Cadence, Cents, IsoDate, PaySchedule, VariableBudgetRow } from "@budget/engine" */
+/** @import { Cadence, Cents, IsoDate, PaySchedule, PaySegment, VariableBudgetRow } from "@budget/engine" */
 
 /**
  * @typedef {{ id: string, categoryId: string, amountCents: Cents, cadence: Cadence, effectiveFrom: IsoDate, note: string | null }} StoredVariableBudget
@@ -21,21 +21,21 @@ import { getPrimaryPaySchedule } from "./income.js";
  * @param {VariableCostCategory} category
  * @param {StoredVariableBudget[]} ownBudgetRows
  * @param {Cents[]} ownActualsCents
- * @param {PaySchedule | null} primaryPaySchedule
+ * @param {PaySchedule | null} paySchedule the one in force on `today`
  * @param {IsoDate} today
  */
-export function summarizeVariableCategory(category, ownBudgetRows, ownActualsCents, primaryPaySchedule, today) {
+export function summarizeVariableCategory(category, ownBudgetRows, ownActualsCents, paySchedule, today) {
   const currentBudget = resolveVariableBudget(ownBudgetRows, today);
   const budgetPerMonthCents = currentBudget ? equivalent(currentBudget.amountCents, currentBudget.cadence, "monthly") : 0;
 
   // Actuals are recorded one per pay cycle, so their mean is a per-cycle
   // figure — `equivalent()` (never manual cadence math, per phases/
   // README.md "Money") converts it to monthly using the household's actual
-  // cycle length, the primary pay schedule's cadence.
+  // cycle length, the cadence of the pay schedule in force on `today`.
   const trailingAveragePerCycleCents = trailingAverageCents(ownActualsCents);
   const trailingAveragePerMonthCents =
-    trailingAveragePerCycleCents !== null && primaryPaySchedule
-      ? equivalent(trailingAveragePerCycleCents, primaryPaySchedule.cadence, "monthly")
+    trailingAveragePerCycleCents !== null && paySchedule
+      ? equivalent(trailingAveragePerCycleCents, paySchedule.cadence, "monthly")
       : null;
 
   return {
@@ -78,16 +78,16 @@ export async function loadActiveVariableCategories(db) {
  * @param {IsoDate} on
  */
 export async function summarizeVariableCosts(db, on) {
-  const [categories, budgetRows, actualRows, primary] = await Promise.all([
+  const [categories, budgetRows, actualRows, paySchedule] = await Promise.all([
     loadActiveVariableCategories(db),
     db.query.variableBudgets.findMany(),
     db.query.variableActuals.findMany(),
-    getPrimaryPaySchedule(db),
+    payScheduleOn(db, on),
   ]);
 
   /** @type {{ code: string, message: string, categoryId?: string }[]} */
   const warnings = [];
-  if (!primary) {
+  if (!paySchedule) {
     warnings.push({
       code: "no_primary_pay_schedule",
       message: "Set a primary pay schedule to see trailing averages.",
@@ -106,7 +106,7 @@ export async function summarizeVariableCosts(db, on) {
       });
     }
 
-    return summarizeVariableCategory(cat, ownBudgetRows, ownActualsCents, primary, on);
+    return summarizeVariableCategory(cat, ownBudgetRows, ownActualsCents, paySchedule, on);
   });
 
   const essentialPerMonthCents = byCategory
@@ -124,25 +124,30 @@ export async function summarizeVariableCosts(db, on) {
  * Ordinal 1 ("Previous cycle") is the cycle `today` currently falls inside —
  * variable spending is checked in on as it happens, unlike a bill's fixed
  * due date — and each earlier ordinal steps back one full cycle via the
- * engine's own `resolveCycle`, never by re-deriving cadence arithmetic here
- * (phases/07-variable-costs.md "API").
+ * engine's own `resolveCycleAcross`, never by re-deriving cadence arithmetic
+ * here (phases/07-variable-costs.md "API").
  *
- * @param {PaySchedule} primaryPaySchedule
+ * Stepping back through the segments, not one schedule, is what keeps a change
+ * of payday from moving the cycles before it: recorded actuals are keyed by
+ * `cycle_start`, so an older cycle must keep the bounds it was entered under.
+ * Stops early if the segments leave an earlier day uncovered.
+ *
+ * @param {PaySegment[]} segments
  * @param {IsoDate} today
  * @param {number} periods
  */
-export function buildCycleScaffold(primaryPaySchedule, today, periods) {
+export function buildCycleScaffold(segments, today, periods) {
   /** @type {{ ordinal: number, label: string, cycleStart: IsoDate, cycleEnd: IsoDate }[]} */
   const cycles = [];
-  let cursor = resolveCycle(primaryPaySchedule, today);
-  for (let i = 0; i < periods; i++) {
+  let cursor = resolveCycleAcross(segments, today);
+  for (let i = 0; i < periods && cursor !== null; i++) {
     cycles.push({
       ordinal: i + 1,
       label: i === 0 ? "Previous cycle" : `${i + 1} cycles ago`,
       cycleStart: cursor.cycleStart,
       cycleEnd: cursor.cycleEnd,
     });
-    cursor = resolveCycle(primaryPaySchedule, addDaysIso(cursor.cycleStart, -1));
+    cursor = resolveCycleAcross(segments, addDaysIso(cursor.cycleStart, -1));
   }
   return cycles;
 }

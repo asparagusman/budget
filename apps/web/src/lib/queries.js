@@ -9,7 +9,7 @@ import { readApiError } from "@/lib/api-error.js";
 /** @import { Projections, NetWorth } from "@/routes/projections-page.jsx" */
 /** @import { IncomeVariant, Person, ScheduleEntry, ResolveResult } from "@/routes/income-page.jsx" */
 /** @import { CostCategory, Cycle, VariableBudget, VariableCostsSummary } from "@/routes/variable-costs-page.jsx" */
-/** @import { Plan } from "@/routes/allocation-page.jsx" */
+/** @import { PaySegmentsPayload, PlansPayload } from "@/lib/plans.js" */
 /** @import { MergedInstance } from "@/routes/calendar-page.jsx" */
 /** @import { Bill } from "@/lib/fixed-costs-draft.js" */
 /** @import { HousePayload } from "@/lib/house.js" */
@@ -245,12 +245,34 @@ export const variableCostsCyclesQueryOptions = (periods, today) =>
     },
   });
 
-export const allocationPlansQueryOptions = () =>
+/**
+ * The browser's today, sent: which plan is in use now, and when the others
+ * start, are counted from it.
+ *
+ * @param {string} today
+ */
+export const allocationPlansQueryOptions = (today) =>
   queryOptions({
-    queryKey: ["allocation-plans"],
+    queryKey: ["allocation-plans", today],
     queryFn: async () => {
-      const res = await api["allocation-plans"].$get();
+      const res = await api["allocation-plans"].$get({ query: { on: today } });
       if (!res.ok) throw new Error(await readApiError(res));
-      return /** @type {{ plans: Plan[] }} */ (await res.json()).plans;
+      return /** @type {PlansPayload} */ (await res.json());
+    },
+  });
+
+/**
+ * Which pay schedule applies when, for drawing paydays across a change of
+ * payday (`projectPaydaysAcross`). Keyed under "pay-schedules" so every edit
+ * that already invalidates those refreshes this too; an edit to the variant
+ * schedule, or to which payday a variant uses, has to as well.
+ */
+export const paySegmentsQueryOptions = () =>
+  queryOptions({
+    queryKey: ["pay-schedules", "segments"],
+    queryFn: async () => {
+      const res = await api["pay-schedules"].segments.$get();
+      if (!res.ok) throw new Error(await readApiError(res));
+      return /** @type {PaySegmentsPayload} */ (await res.json()).segments;
     },
   });

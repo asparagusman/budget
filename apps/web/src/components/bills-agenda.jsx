@@ -1,7 +1,7 @@
 import { useMemo } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
-import { addDaysIso, projectPaydays } from "@budget/engine";
+import { addDaysIso, projectPaydaysAcross } from "@budget/engine";
 import { CalendarDaysIcon } from "lucide-react";
 import { Badge } from "@/components/ui/badge.jsx";
 import { EmptyState } from "@/components/empty-state.jsx";
@@ -13,7 +13,7 @@ import { readApiError } from "@/lib/api-error.js";
 import { formatIsoDate, getDateFormat, todayIso } from "@/lib/dates.js";
 import { useSettings } from "@/lib/settings.jsx";
 import { cn } from "@/lib/utils.js";
-import { accountsQueryOptions, billsQueryOptions, paySchedulesQueryOptions } from "@/lib/queries.js";
+import { accountsQueryOptions, billsQueryOptions, paySegmentsQueryOptions } from "@/lib/queries.js";
 
 /** @import { Cents } from "@budget/engine" */
 /** @import { MergedInstance, BillRef } from "@/routes/calendar-page.jsx" */
@@ -66,7 +66,7 @@ export const DAY_LONG = getDateFormat("en-AU", { weekday: "long", day: "numeric"
  */
 export function BillsAgenda({ window, emptyTitle, emptyDescription, onSelectDay }) {
   const { locale } = useSettings();
-  const paySchedulesQuery = useQuery(paySchedulesQueryOptions());
+  const segmentsQuery = useQuery(paySegmentsQueryOptions());
   const billsQuery = useQuery(billsQueryOptions());
   const accountsQuery = useQuery(accountsQueryOptions());
   // Under the "bill-instances" key so every save that invalidates the
@@ -92,15 +92,18 @@ export function BillsAgenda({ window, emptyTitle, emptyDescription, onSelectDay 
     return map;
   }, [instancesQuery.data]);
 
-  const primarySchedule = (paySchedulesQuery.data ?? []).find((s) => s.isPrimary) ?? null;
+  // Segments, not the primary schedule, so paydays stay right across a change
+  // of payday.
+  const paySegments = segmentsQuery.data;
+  const hasPaySchedule = (paySegments?.length ?? 0) > 0;
   const paydaySet = useMemo(() => {
-    if (!primarySchedule) return new Set();
+    if (!paySegments || paySegments.length === 0) return new Set();
     try {
-      return new Set(projectPaydays({ anchorDate: primarySchedule.anchorDate, cadence: primarySchedule.cadence }, window));
+      return new Set(projectPaydaysAcross(paySegments, window));
     } catch {
       return new Set();
     }
-  }, [primarySchedule, window]);
+  }, [paySegments, window]);
 
   const days = useMemo(() => [...new Set([...instancesByDate.keys(), ...paydaySet])].sort(), [instancesByDate, paydaySet]);
 
@@ -125,7 +128,7 @@ export function BillsAgenda({ window, emptyTitle, emptyDescription, onSelectDay 
         await res.json()
       );
     },
-    enabled: primarySchedule !== null && balanceFrom !== null && balanceFrom < window.to,
+    enabled: hasPaySchedule && balanceFrom !== null && balanceFrom < window.to,
   });
   // A day's closing balance: its last point, since one day can carry a
   // payday and several bills.
@@ -140,8 +143,8 @@ export function BillsAgenda({ window, emptyTitle, emptyDescription, onSelectDay 
   const todayIsoDate = todayIso();
   // A failed load used to fall through to "Nothing this month", which reads
   // as "no bills are due" — the one thing this list must never say wrongly.
-  const loadError = instancesQuery.error ?? billsQuery.error ?? paySchedulesQuery.error ?? null;
-  const loading = instancesQuery.isLoading || billsQuery.isLoading || paySchedulesQuery.isLoading;
+  const loadError = instancesQuery.error ?? billsQuery.error ?? segmentsQuery.error ?? null;
+  const loading = instancesQuery.isLoading || billsQuery.isLoading || segmentsQuery.isLoading;
 
   if (loadError) {
     return (
@@ -149,7 +152,7 @@ export function BillsAgenda({ window, emptyTitle, emptyDescription, onSelectDay 
         <QueryError
           error={loadError}
           what="these bills and paydays"
-          onRetry={() => Promise.all([instancesQuery.refetch(), billsQuery.refetch(), paySchedulesQuery.refetch()])}
+          onRetry={() => Promise.all([instancesQuery.refetch(), billsQuery.refetch(), segmentsQuery.refetch()])}
         />
       </div>
     );

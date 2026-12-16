@@ -1,4 +1,4 @@
-import { accounts, balanceSnapshots, bills, variableActuals, variableBudgets } from "@budget/schema";
+import { accounts, allocationPlans, balanceSnapshots, bills, variableActuals, variableBudgets } from "@budget/schema";
 import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createReadApp, get } from "../test/app.js";
@@ -165,5 +165,34 @@ describe("a months-of-expenses goal before any costs are recorded", () => {
     const dashboard = await get(app, `/dashboard?on=${ON}`);
     const cover = dashboard.goals.find((/** @type {any} */ g) => g.id === HOUSEHOLD_IDS.mojoGoal);
     expect(cover).toMatchObject({ targetComputable: false, reached: false });
+  });
+});
+
+describe("/goals, against the plan in use", () => {
+  it("funds a goal from the transfers of the plan in use, and from nothing without one", async () => {
+    const { app, close } = await householdAfter(async () => {});
+    const funded = await get(app, `/goals?on=${ON}`);
+    const deposit = funded.goals.find((/** @type {any} */ g) => g.goal.id === HOUSEHOLD_IDS.holidayGoal);
+    const dashboard = await get(app, `/dashboard?on=${ON}`);
+    const transfer = dashboard.allocation.transfers.find(
+      (/** @type {any} */ t) => t.accountId === HOUSEHOLD_IDS.savings,
+    );
+
+    expect(deposit.isFunded).toBe(true);
+    expect(deposit.contributionPerPayCents).toBe(transfer.perPayCents);
+    expect(funded.summary.allocationPlan).toEqual({ id: HOUSEHOLD_IDS.plan, name: "Usual plan" });
+    await close();
+
+    const bare = await householdAfter(async (db) => {
+      await db.update(allocationPlans).set({ isInUse: false }).where(eq(allocationPlans.id, HOUSEHOLD_IDS.plan));
+    });
+    const unfunded = await get(bare.app, `/goals?on=${ON}`);
+    const none = unfunded.goals.find((/** @type {any} */ g) => g.goal.id === HOUSEHOLD_IDS.holidayGoal);
+    // Zero rather than another plan's figure.
+    expect(none.isFunded).toBe(false);
+    expect(none.contributionPerPayCents).toBe(0);
+    expect(unfunded.summary.allocationPlan).toBeNull();
+    expect(unfunded.warnings.map((/** @type {any} */ w) => w.code)).toContain("no_plan_for_variant");
+    await bare.close();
   });
 });

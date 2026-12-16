@@ -579,13 +579,13 @@ export function ProjectionsPage() {
                 accumulated, so compounding it would project money you&apos;ve already used.
               </TooltipContent>
             </Tooltip>
-            {/* Nothing until it's known: "no active allocation" while the
+            {/* Nothing until it's known: "no plan in use" while the
                 answer is still in flight is a claim, not a placeholder. */}
             {!projections
               ? null
               : projections.allocationPlan
                 ? `Contributions from the ${projections.allocationPlan.name} allocation`
-                : "No active allocation — contributions read as zero"}
+                : "No plan in use — contributions read as zero"}
           </span>
         }
         actions={

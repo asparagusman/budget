@@ -220,3 +220,107 @@ describe("archiving the income-landing account", () => {
     expect(res.body.error.code).toBe("archived");
   });
 });
+
+describe("the spending account flag", () => {
+  /** @param {string} name @param {Record<string, unknown>} [flags] */
+  const createAccount = (name, flags = {}) => send("POST", "/accounts", { name, type: "transaction", ...flags });
+
+  it("is listed, and set on create like the landing flag", async () => {
+    const created = await createAccount("Spending", { isSpending: true });
+    expect(created.status).toBe(201);
+    expect(created.body.account.isSpending).toBe(true);
+
+    const listed = await send("GET", "/accounts");
+    expect(listed.body.accounts.map((/** @type {any} */ a) => [a.name, a.isSpending])).toEqual([["Spending", true]]);
+  });
+
+  it("is refused for a second live account, on create and on update", async () => {
+    await createAccount("Spending", { isSpending: true });
+    const other = await createAccount("Other");
+
+    const second = await createAccount("Second", { isSpending: true });
+    expect(second.status).toBe(400);
+    expect(second.body.error.code).toBe("spending_conflict");
+
+    const promoted = await send("PATCH", `/accounts/${other.body.account.id}`, { isSpending: true });
+    expect(promoted.status).toBe(400);
+    expect(promoted.body.error.code).toBe("spending_conflict");
+  });
+
+  it("is left alone by a PATCH that doesn't mention it", async () => {
+    const created = await createAccount("Spending", { isSpending: true });
+    const renamed = await send("PATCH", `/accounts/${created.body.account.id}`, { name: "Everyday spending" });
+    expect(renamed.body.account.isSpending).toBe(true);
+  });
+
+  it("gives up the flag on archive, so another account can take it", async () => {
+    const first = await createAccount("Spending", { isSpending: true });
+    expect((await send("DELETE", `/accounts/${first.body.account.id}`)).status).toBe(200);
+    const archived = await db.query.accounts.findFirst({ where: eq(accounts.id, first.body.account.id) });
+    expect(archived?.isSpending).toBe(false);
+
+    expect((await createAccount("New spending", { isSpending: true })).status).toBe(201);
+  });
+
+  it("is not counted when an archived row still holds the flag", async () => {
+    await db.insert(accounts).values({
+      name: "Old spending",
+      type: "transaction",
+      isSpending: true,
+      archivedAt: new Date("2026-01-01T00:00:00Z"),
+    });
+    expect((await createAccount("Spending", { isSpending: true })).status).toBe(201);
+  });
+
+  it("refuses to make an archived account the spending one", async () => {
+    const created = await createAccount("Old");
+    await send("DELETE", `/accounts/${created.body.account.id}`);
+    const res = await send("PATCH", `/accounts/${created.body.account.id}`, { isSpending: true });
+    expect(res.status).toBe(400);
+    expect(res.body.error.code).toBe("archived");
+  });
+
+  it("is audited like the landing flag", async () => {
+    const created = await createAccount("Spending", { isSpending: true });
+    await send("PATCH", `/accounts/${created.body.account.id}`, { isSpending: false });
+    await send("DELETE", `/accounts/${created.body.account.id}`);
+    const log = await db.query.auditLog.findMany();
+    const byAction = Object.fromEntries(log.map((row) => [row.action, row.metadata]));
+    expect(byAction["account.create"]).toMatchObject({ isSpending: true });
+    expect(byAction["account.update"]).toMatchObject({ isSpending: false });
+    expect(byAction["account.archive"]).toMatchObject({ wasSpending: false });
+  });
+
+  describe("beside the landing flag", () => {
+    it("refuses setting spending on the landing account, naming it", async () => {
+      const landing = await createAccount("Everyday", { isIncomeLanding: true });
+      const res = await send("PATCH", `/accounts/${landing.body.account.id}`, { isSpending: true });
+      expect(res.status).toBe(400);
+      expect(res.body.error.message).toContain("Everyday");
+      expect(res.body.error.message).toContain("income-landing");
+      const stored = await db.query.accounts.findFirst({ where: eq(accounts.id, landing.body.account.id) });
+      expect(stored).toMatchObject({ isIncomeLanding: true, isSpending: false });
+    });
+
+    it("refuses setting landing on the spending account, naming it", async () => {
+      const spending = await createAccount("Pocket", { isSpending: true });
+      const res = await send("PATCH", `/accounts/${spending.body.account.id}`, { isIncomeLanding: true });
+      expect(res.status).toBe(400);
+      expect(res.body.error.message).toContain("Pocket");
+      expect(res.body.error.message).toContain("spending account");
+      const stored = await db.query.accounts.findFirst({ where: eq(accounts.id, spending.body.account.id) });
+      expect(stored).toMatchObject({ isIncomeLanding: false, isSpending: true });
+    });
+
+    it("refuses both flags together, on create and on update", async () => {
+      const created = await createAccount("Both", { isIncomeLanding: true, isSpending: true });
+      expect(created.status).toBe(400);
+      expect(created.body.error.message).toContain("Both");
+
+      const plain = await createAccount("Plain");
+      const res = await send("PATCH", `/accounts/${plain.body.account.id}`, { isIncomeLanding: true, isSpending: true });
+      expect(res.status).toBe(400);
+      expect(await db.$count(accounts)).toBe(1);
+    });
+  });
+});

@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { projectPaydays } from "@budget/engine";
+import { projectPaydaysAcross } from "@budget/engine";
 import { CalendarDaysIcon, ChevronLeftIcon, ChevronRightIcon, ListIcon } from "lucide-react";
 import { Badge } from "@/components/ui/badge.jsx";
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "@/components/ui/sheet.jsx";
@@ -26,7 +26,7 @@ import { useSettings } from "@/lib/settings.jsx";
 import { todayIso } from "@/lib/dates.js";
 import { LG, useMediaQuery } from "@/lib/use-media-query.js";
 import { cn } from "@/lib/utils.js";
-import { billsQueryOptions, calendarInstancesQueryOptions, paySchedulesQueryOptions } from "@/lib/queries.js";
+import { billsQueryOptions, calendarInstancesQueryOptions, paySegmentsQueryOptions } from "@/lib/queries.js";
 
 /** @import { Cents } from "@budget/engine" */
 /** @typedef {{ billId: string, dueDate: string, expectedCents: Cents, actualCents: Cents | null, isOverride: boolean, isOrphan: boolean }} MergedInstance */
@@ -126,8 +126,8 @@ function DayDetailSheet({ date, onOpenChange, instances, isPayday, billsById }) 
 }
 
 /**
- * Cash flow by real date, built on the primary pay schedule and projected
- * instances — a month grid on desktop, an agenda list by default on mobile
+ * Cash flow by real date, built on the pay schedule in force each day and
+ * projected instances — a month grid on desktop, an agenda list by default on mobile
  * (phases/06-fixed-costs.md "/calendar": "A month grid at 375px cannot show
  * amounts legibly").
  */
@@ -143,7 +143,7 @@ export function CalendarPage() {
 
   const yearWindow = useMemo(() => ({ from: `${year}-01-01`, to: `${year + 1}-01-01` }), [year]);
 
-  const paySchedulesQuery = useQuery(paySchedulesQueryOptions());
+  const segmentsQuery = useQuery(paySegmentsQueryOptions());
 
   const billsQuery = useQuery(billsQueryOptions());
 
@@ -161,15 +161,17 @@ export function CalendarPage() {
     return map;
   }, [instancesQuery.data]);
 
-  const primarySchedule = (paySchedulesQuery.data ?? []).find((s) => s.isPrimary) ?? null;
+  // Segments, not the primary schedule, so paydays stay right across a change
+  // of payday.
+  const paySegments = segmentsQuery.data;
   const paydaySet = useMemo(() => {
-    if (!primarySchedule) return new Set();
+    if (!paySegments || paySegments.length === 0) return new Set();
     try {
-      return new Set(projectPaydays({ anchorDate: primarySchedule.anchorDate, cadence: primarySchedule.cadence }, yearWindow));
+      return new Set(projectPaydaysAcross(paySegments, yearWindow));
     } catch {
       return new Set();
     }
-  }, [primarySchedule, yearWindow]);
+  }, [paySegments, yearWindow]);
 
   // The Agenda view fetches its own month, so it can share one component
   // with /fixed-costs; the grid, the chart and the day sheet read the year.
@@ -207,7 +209,7 @@ export function CalendarPage() {
   const cells = useMemo(() => monthGridDays(year, month), [year, month]);
   // A failed load used to fall through to "Nothing this month", which reads
   // as "no bills are due" — the one thing this screen must never say wrongly.
-  const loadError = instancesQuery.error ?? billsQuery.error ?? paySchedulesQuery.error ?? null;
+  const loadError = instancesQuery.error ?? billsQuery.error ?? segmentsQuery.error ?? null;
 
   /** @param {number} delta */
   function goToMonth(delta) {
@@ -297,7 +299,7 @@ export function CalendarPage() {
             <QueryError
               error={loadError}
               what="this month's bills and paydays"
-              onRetry={() => Promise.all([instancesQuery.refetch(), billsQuery.refetch(), paySchedulesQuery.refetch()])}
+              onRetry={() => Promise.all([instancesQuery.refetch(), billsQuery.refetch(), segmentsQuery.refetch()])}
             />
           </div>
         ) : view === "month" ? (

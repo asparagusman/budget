@@ -1,4 +1,16 @@
-import { bills, importCommitFormSchema, importPreviewFormSchema, MAX_IMPORT_UPLOAD_BYTES, people } from "@budget/schema";
+import {
+  accounts,
+  allocationLines,
+  allocationPlans,
+  allocationVersions,
+  bills,
+  importCommitFormSchema,
+  importPreviewFormSchema,
+  incomeVariants,
+  MAX_IMPORT_UPLOAD_BYTES,
+  people,
+  settings,
+} from "@budget/schema";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -382,5 +394,250 @@ describe("POST /import/commit", () => {
     const body = await json(res);
     expect(body.error.code).toBe("invalid_selection");
     expect(body.error.message).toContain("Still unmapped");
+  });
+});
+
+describe("POST /import/commit and the plan model", () => {
+  /** @param {Buffer} bytes */
+  const fileOf = (bytes) => new File([new Uint8Array(bytes)], "fixture.xlsx", { type: XLSX });
+
+  /**
+   * Previews then commits a workbook, ticking every row the preview offers
+   * plus all of the named sheets' plan rows, cost and leftover rows included.
+   *
+   * @param {{ bytes?: Buffer, sheets?: string[], destinations?: (preview: any) => Record<string, any>, anchorDate?: string }} [options]
+   */
+  async function importPlans({ bytes = workbook, sheets = ["Usual"], destinations, anchorDate = "2026-03-13" } = {}) {
+    const preview = (await json(await post("preview", fileOf(bytes)))).preview;
+    const chosen = preview.plans.filter((/** @type {any} */ p) => sheets.includes(p.name));
+    const selected = [
+      ...preview.people.map((/** @type {any} */ p) => p.key),
+      ...preview.variants.map((/** @type {any} */ v) => v.key),
+      ...preview.variants.flatMap((/** @type {any} */ v) => v.lines.map((/** @type {any} */ l) => l.key)),
+      ...preview.fixedCategories.map((/** @type {any} */ c) => c.key),
+      ...preview.bills.filter((/** @type {any} */ b) => b.defaultSelected).map((/** @type {any} */ b) => b.key),
+      ...preview.variableCategories.map((/** @type {any} */ c) => c.key),
+      ...chosen.flatMap((/** @type {any} */ p) => p.lines.map((/** @type {any} */ l) => l.key)),
+    ];
+    /** @type {Record<string, any>} */
+    const byName = {};
+    for (const d of preview.destinations) byName[d.key] = { create: { name: d.raw, type: "transaction" } };
+    const res = await post(
+      "commit",
+      fileOf(bytes),
+      JSON.stringify({ anchorDate, selected, destinations: destinations ? destinations(preview) : byName, planVariants: {} }),
+    );
+    return { res, body: await json(res), preview };
+  }
+
+  /** @param {string} name */
+  const accountNamed = (name) => db.query.accounts.findFirst({ where: eq(accounts.name, name) });
+
+  /** @param {string} planName */
+  async function versionsOf(planName) {
+    const plan = await db.query.allocationPlans.findFirst({ where: eq(allocationPlans.name, planName) });
+    if (!plan) throw new Error(`no plan ${planName}`);
+    const versions = await db.query.allocationVersions.findMany({
+      where: eq(allocationVersions.planId, plan.id),
+      orderBy: (v, { asc }) => asc(v.version),
+    });
+    return { plan, versions };
+  }
+
+  it("writes the middle lines only, as a draft, and never puts the plan in use", async () => {
+    const { res, body } = await importPlans();
+    expect(res.status).toBe(200);
+
+    const { plan, versions } = await versionsOf("Usual");
+    expect(plan.isInUse).toBe(false);
+    expect(versions.map((v) => v.status)).toEqual(["draft"]);
+    const lines = await db.query.allocationLines.findMany({
+      where: eq(allocationLines.versionId, versions[0]?.id ?? ""),
+      orderBy: (l, { asc }) => asc(l.sortOrder),
+    });
+    // Four stage-2 rows in the workbook; its two cost rows and two leftover rows are skipped.
+    expect(lines.map((l) => [l.stage, l.label, l.basis])).toEqual([
+      [2, "Mojo", "pct_of_gross"],
+      [2, "House", "pct_of_gross"],
+      [2, "Giving", "pct_of_gross"],
+      [2, "Investing", "pct_of_gross"],
+    ]);
+    expect(body.counts.plans).toBe(1);
+  });
+
+  it("only asks for accounts the middle lines use", async () => {
+    const { res } = await importPlans({
+      destinations: (preview) =>
+        Object.fromEntries(
+          preview.destinations
+            .filter((/** @type {any} */ d) => !/no move required|2UP/i.test(d.raw))
+            .map((/** @type {any} */ d) => [d.key, { create: { name: d.raw, type: "transaction" } }]),
+        ),
+    });
+    expect(res.status).toBe(200);
+  });
+
+  describe("the spending account", () => {
+    it("is set from where the workbook sent essentials", async () => {
+      const bytes = await makeFixtureWorkbook({ essentialsDestination: "to ubank (Spending)" });
+      const { body } = await importPlans({ bytes });
+
+      const spending = await accountNamed("to ubank (Spending)");
+      expect(spending?.isSpending).toBe(true);
+      expect(await db.$count(accounts, eq(accounts.isSpending, true))).toBe(1);
+      expect(body.spendingAccountSet).toEqual({ id: spending?.id, name: "to ubank (Spending)" });
+      expect(body.nextSteps.join(" ")).toContain("\"to ubank (Spending)\" is now the spending account");
+    });
+
+    it("is left alone when one is already flagged", async () => {
+      const [existing] = await db.insert(accounts).values({ name: "Pocket", type: "transaction", isSpending: true }).returning();
+      const bytes = await makeFixtureWorkbook({ essentialsDestination: "to ubank (Spending)" });
+      const { body } = await importPlans({ bytes });
+
+      expect((await accountNamed("to ubank (Spending)"))?.isSpending).toBe(false);
+      expect((await accountNamed("Pocket"))?.id).toBe(existing?.id);
+      expect((await accountNamed("Pocket"))?.isSpending).toBe(true);
+      expect(body.spendingAccountSet).toBeNull();
+    });
+
+    it("is not the landing account", async () => {
+      // The default workbook sends essentials to its "no move required" account.
+      const { body } = await importPlans();
+      expect(await db.$count(accounts, eq(accounts.isSpending, true))).toBe(0);
+      expect(body.spendingAccountSet).toBeNull();
+      expect(body.nextSteps.join(" ")).toContain("No account is flagged as the spending account");
+
+      // Nor the flagged landing account, whatever the workbook calls it.
+      const [landing] = await db.insert(accounts).values({ name: "Main", type: "transaction", isIncomeLanding: true }).returning();
+      const bytes = await makeFixtureWorkbook({ essentialsDestination: "Main" });
+      const again = await importPlans({ bytes });
+      expect(again.body.spendingAccountSet).toBeNull();
+      expect((await db.query.accounts.findFirst({ where: eq(accounts.id, landing?.id ?? "") }))?.isSpending).toBe(false);
+    });
+  });
+
+  describe("the leftover splits", () => {
+    it("are saved from the workbook's leftover rows when none exist", async () => {
+      const { body } = await importPlans();
+      const row = await db.query.settings.findFirst({ where: eq(settings.key, "leftoverSplits") });
+      expect(row?.value).toEqual([
+        { label: "Spending", share: 75 },
+        { label: "Buffer", share: 25 },
+      ]);
+      expect(body.leftoverSplitsSaved).toBe(2);
+    });
+
+    it("never overwrite a setting that exists, even an empty one", async () => {
+      await db.insert(settings).values({ key: "leftoverSplits", value: [] });
+      const { body } = await importPlans();
+      const row = await db.query.settings.findFirst({ where: eq(settings.key, "leftoverSplits") });
+      expect(row?.value).toEqual([]);
+      expect(body.leftoverSplitsSaved).toBe(0);
+    });
+  });
+
+  describe("a re-import over an open draft", () => {
+    it("keeps the draft in the plan's history instead of replacing it", async () => {
+      await importPlans();
+      const first = (await versionsOf("Usual")).versions[0];
+      if (!first) throw new Error("no first draft");
+
+      // The preview says so in words that are true.
+      const again = await json(await post("preview", workbookFile()));
+      const overwrite = again.reimport.overwrites.find((/** @type {any} */ o) => o.kind === "plan");
+      expect(overwrite.message).toContain("kept in the plan's history");
+      expect(overwrite.message).not.toContain("replaced");
+      expect(overwrite.message).not.toContain("losing");
+      const rules = again.reimport.rules.join(" ");
+      expect(rules).not.toContain("replaced by the workbook");
+      expect(rules).toContain("never puts a plan in use");
+
+      const { body } = await importPlans();
+      const { plan, versions } = await versionsOf("Usual");
+      expect(versions.map((v) => [v.version, v.status])).toEqual([
+        [1, "archived"],
+        [2, "draft"],
+      ]);
+      expect(versions[0]?.id).toBe(first.id);
+      expect(versions[0]?.discardedAt).not.toBeNull();
+      // The stashed lines are still there to restore.
+      expect(await db.$count(allocationLines, eq(allocationLines.versionId, first.id))).toBe(4);
+      expect(plan.isInUse).toBe(false);
+      expect(body.nextSteps.join(" ")).toContain("kept in the plan's history");
+    });
+
+    it("does not touch the version in use", async () => {
+      await importPlans();
+      const { plan, versions } = await versionsOf("Usual");
+      const draft = versions[0];
+      if (!draft) throw new Error("no draft");
+      await db.update(allocationVersions).set({ status: "active", activatedAt: new Date() }).where(eq(allocationVersions.id, draft.id));
+      await db.update(allocationPlans).set({ isInUse: true }).where(eq(allocationPlans.id, plan.id));
+
+      await importPlans();
+      const after = await versionsOf("Usual");
+      expect(after.plan.isInUse).toBe(true);
+      expect(after.versions.map((v) => [v.version, v.status])).toEqual([
+        [1, "active"],
+        [2, "draft"],
+      ]);
+    });
+  });
+
+  it("moves a plan to the workbook's income by the same rule as changing it on screen", async () => {
+    await importPlans();
+    const { plan } = await versionsOf("Usual");
+    const home = plan.incomeVariantId;
+    const [other] = await db.insert(incomeVariants).values({ name: "Somewhere else" }).returning();
+    if (!other) throw new Error("no variant");
+
+    // In use elsewhere, and its workbook income has no plan in use: it moves and stays in use.
+    await db.update(allocationPlans).set({ incomeVariantId: other.id, isInUse: true }).where(eq(allocationPlans.id, plan.id));
+    expect((await importPlans()).res.status).toBe(200);
+    expect((await versionsOf("Usual")).plan).toMatchObject({ incomeVariantId: home, isInUse: true });
+
+    // The workbook income already has one in use: that one stays, this one is set aside.
+    await db.update(allocationPlans).set({ incomeVariantId: other.id }).where(eq(allocationPlans.id, plan.id));
+    const [rival] = await db.insert(allocationPlans).values({ name: "Rival", incomeVariantId: home, isInUse: true }).returning();
+    expect((await importPlans()).res.status).toBe(200);
+    expect((await versionsOf("Usual")).plan).toMatchObject({ incomeVariantId: home, isInUse: false });
+    expect((await versionsOf("Rival")).plan).toMatchObject({ id: rival?.id, isInUse: true });
+  });
+
+  describe("the reconciliation", () => {
+    it("is what the app will compute: essentials and leftover go to the spending account", async () => {
+      const bytes = await makeFixtureWorkbook({ essentialsDestination: "to ubank (Spending)" });
+      const { body } = await importPlans({ bytes });
+      const [plan] = body.reconciliation.plans;
+      const spending = await accountNamed("to ubank (Spending)");
+
+      expect(plan.reconciles).toBe(true);
+      const toSpending = plan.importedTransfers.find((/** @type {any} */ t) => t.accountId === spending?.id);
+      expect(toSpending).toBeDefined();
+      expect(toSpending.isNoOp).toBe(false);
+      expect(toSpending.perPayCents).toBeGreaterThan(0);
+      // Said in the workbook's words: the essentials row and the leftover rows.
+      expect(toSpending.destinations).toEqual(expect.arrayContaining(["to ubank (Spending)", "to 2UP"]));
+      // Fixed costs stay in the landing account, which is not a transfer.
+      const landing = plan.importedTransfers.find((/** @type {any} */ t) => t.isNoOp);
+      expect(landing.accountName).toBe("Income + Bills (No move required)");
+    });
+
+    it("keeps the leftover in the landing account when there is no spending account", async () => {
+      const { body } = await importPlans();
+      const [plan] = body.reconciliation.plans;
+      expect(plan.reconciles).toBe(true);
+      expect(plan.importedTransfers.some((/** @type {any} */ t) => t.accountName === "to 2UP")).toBe(false);
+      // The workbook sent the leftover to 2UP; the app, as set up, will not.
+      expect(plan.spreadsheetTransfers.some((/** @type {any} */ t) => t.label === "2UP")).toBe(true);
+    });
+  });
+
+  it("says plans are drafts that need using, not applying", async () => {
+    const { body } = await importPlans();
+    const text = body.nextSteps.join(" ");
+    expect(text).toContain("imported, with the Save, Invest & Give lines only and not in use yet");
+    expect(text).toContain("Nothing is in use until you choose Use on Allocation");
+    expect(text).not.toContain("DRAFT");
   });
 });

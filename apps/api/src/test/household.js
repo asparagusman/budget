@@ -2,7 +2,6 @@ import {
   accounts,
   allocationLines,
   allocationPlans,
-  allocationStageGoals,
   allocationVersions,
   balanceSnapshots,
   bills,
@@ -199,7 +198,7 @@ export async function seedHousehold(db) {
     { categoryId: ID.groceries, cycleStart: "2026-02-13", amountCents: 66_000 },
   ]);
 
-  await db.insert(allocationPlans).values({ id: ID.plan, name: "Usual plan", incomeVariantId: ID.usual });
+  await db.insert(allocationPlans).values({ id: ID.plan, name: "Usual plan", incomeVariantId: ID.usual, isInUse: true });
   await db.insert(allocationVersions).values({
     id: ID.activeVersion,
     planId: ID.plan,
@@ -208,20 +207,13 @@ export async function seedHousehold(db) {
     activatedAt: new Date("2026-01-02T00:00:00Z"),
   });
 
-  // One line per interesting basis, spread across all three sections, and a
-  // sweep last so nothing is left unallocated by construction.
+  // A plan holds its middle section only: fixed costs, essentials and the
+  // leftover are built around these on every compute. No spending account is
+  // flagged, so essentials and leftover stay in Everyday, the landing account;
+  // a test that wants them elsewhere flags one itself.
   await db.insert(allocationLines).values([
-    { versionId: ID.activeVersion, stage: 1, label: "Bills", basis: "from_fixed_costs", accountId: ID.everyday, sortOrder: 0 },
-    { versionId: ID.activeVersion, stage: 1, label: "Essentials", basis: "from_variable_essentials", accountId: ID.everyday, sortOrder: 1 },
-    { versionId: ID.activeVersion, stage: 2, label: "Mojo", basis: "pct_of_gross", value: 10, accountId: ID.mojo, sortOrder: 2 },
-    { versionId: ID.activeVersion, stage: 2, label: "House deposit", basis: "fixed_amount", value: 80_000, accountId: ID.savings, sortOrder: 3 },
-    { versionId: ID.activeVersion, stage: 3, label: "Spending", basis: "sweep", accountId: ID.everyday, sortOrder: 4 },
-  ]);
-
-  await db.insert(allocationStageGoals).values([
-    { versionId: ID.activeVersion, stage: 1, goalPct: 55 },
-    { versionId: ID.activeVersion, stage: 2, goalPct: 20 },
-    { versionId: ID.activeVersion, stage: 3, goalPct: 25 },
+    { versionId: ID.activeVersion, stage: 2, label: "Mojo", basis: "pct_of_gross", value: 10, accountId: ID.mojo, sortOrder: 0 },
+    { versionId: ID.activeVersion, stage: 2, label: "House deposit", basis: "fixed_amount", value: 80_000, accountId: ID.savings, sortOrder: 1 },
   ]);
 
   // Two snapshots per account, a month apart, so the net-worth series has a

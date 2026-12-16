@@ -760,7 +760,7 @@ function SettingsSheet({ open, onOpenChange, payload, submitting, onSubmit }) {
             <PageGroup title="Giving and saving that carry on">
               {options.lines.length === 0 ? (
                 <p className="px-1 text-sm text-text-muted">
-                  The chosen income has no active allocation plan, so there's nothing to carry on.
+                  The chosen income has no plan in use, so there's nothing to carry on.
                 </p>
               ) : (
                 <ul className="divide-y divide-border overflow-hidden rounded-(--radius-card) bg-surface shadow-(--shadow-card)">

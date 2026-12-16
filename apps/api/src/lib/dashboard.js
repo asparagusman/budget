@@ -2,28 +2,32 @@ import {
   addDaysIso,
   ALLOCATION_SECTIONS,
   daysBetween,
+  diffAllocations,
   equivalent,
-  resolveCycle,
+  resolveCycleAcross,
   resolveVariant,
+  splitLeftover,
   sumCents,
 } from "@budget/engine";
 import {
   findVersionByStatus,
-  linesForVersion,
   loadAllocationContext,
-  compareWithApplied,
-  readAppliedSnapshot,
+  loadInForce,
+  loadScheduleEntries,
+  middleLineRows,
   resolveActiveAllocation,
-  serializeLine,
 } from "./allocation.js";
 import { getBackupStatus } from "./backup.js";
+import { bankRecordOn, compareWithBank, readBankRecord, snapshotAsResult } from "./bank.js";
 import { projectActiveBills } from "./bills.js";
 import { todayIso } from "./dates.js";
 import { loadGoals, loadNetWorth } from "./goals.js";
-import { serializeVariant } from "./income.js";
+import { loadPaySegments, serializeVariant } from "./income.js";
 
-/** @import { Cadence, Cents, IsoDate } from "@budget/engine" */
-/** @import { AllocationContext, AppliedComparison } from "./allocation.js" */
+/** @import { AllocationResult, Cadence, Cents, IsoDate } from "@budget/engine" */
+/** @import { BankRecord } from "@budget/schema" */
+/** @import { AllocationContext } from "./allocation.js" */
+/** @import { BankComparison } from "./bank.js" */
 
 // Far enough ahead to always find five bills for the Upcoming card, whatever
 // the household's cadences. Nothing is averaged over it — it is a lookup
@@ -91,13 +95,13 @@ const WARNING_HREFS = {
   variant_overlap: "/income",
   variant_gap: "/income",
   over_allocated: "/allocation",
-  unallocated: "/allocation",
   unapplied_draft: "/allocation",
-  transfers_drifted: "/allocation",
-  applied_cadence_changed: "/allocation",
   no_active_allocation: "/allocation",
+  no_plan_for_variant: "/allocation",
   ambiguous_active_allocation: "/allocation",
+  ignored_lines: "/allocation",
   no_income_landing_account: "/accounts",
+  no_spending_account: "/accounts",
   // Pay schedules live on /income now (the old Settings tab redirects there),
   // and the section carries this id.
   no_primary_pay_schedule: "/income#pay-schedules",
@@ -109,19 +113,6 @@ const WARNING_HREFS = {
   no_budget_set: "/costs/variable",
   backup_failed: "/admin/backups",
   backup_overdue: "/admin/backups",
-};
-
-// How a cadence reads inside a sentence the API composes. The web has its own
-// labels for its own controls; a warning is prose, so it needs prose.
-/** @type {Record<Cadence, string>} */
-const CADENCE_PHRASES = {
-  weekly: "weekly",
-  fortnightly: "fortnightly",
-  monthly: "monthly",
-  every_2_months: "every two months",
-  quarterly: "quarterly",
-  every_6_months: "every six months",
-  yearly: "yearly",
 };
 
 /** @param {{ code: string, message: string }} warning */
@@ -152,17 +143,12 @@ async function loadFormatters(db) {
     maximumFractionDigits: 2,
   };
   const plain = new Intl.NumberFormat(locale, moneyOptions);
-  // A change is only legible with its direction attached: "+$12.30" and
-  // "−$12.30" are two different instructions to the bank.
-  const signed = new Intl.NumberFormat(locale, { ...moneyOptions, signDisplay: "exceptZero" });
   // A calendar date is a date, not an instant — formatted in UTC so the
   // server's own zone can never move it a day (README "Dates").
   const day = new Intl.DateTimeFormat(locale, { day: "numeric", month: "short", year: "numeric", timeZone: "UTC" });
   return {
     /** @param {Cents} cents */
     money: (cents) => plain.format(cents / 100),
-    /** @param {Cents} cents */
-    signedMoney: (cents) => signed.format(cents / 100),
     /** @param {IsoDate} iso */
     date: (iso) => day.format(new Date(`${iso}T00:00:00Z`)),
   };
@@ -316,27 +302,23 @@ function rollUpVariable(context) {
 }
 
 /**
- * The hero card's figures, grouped by the three SECTIONS — Bills & Essentials,
- * Save Invest & Give, Leftover. They are the headings the spreadsheet has, and
- * they are stages 1/2/3 named, so one tile per section covers every line
- * exactly once and the tiles sum to gross.
- *
- * There is no capping and no "N smaller categories" tile: three sections is
- * three tiles at every width. A per-line `category` grouping lived here, could
- * produce arbitrarily many groups, and had to fall back to grouping by BASIS
- * when no line happened to be named — both paths are gone with the field, and
- * with them the "Allocated out" tile that existed only because the app had no
- * name for the group it was describing (todo.md `[P10-2]`).
+ * The hero card's figures, grouped by the three SECTIONS: Costs, Save Invest &
+ * Give, Leftover. One tile per section covers every composed line exactly once
+ * (`lines` are the ones the result was computed from, ids and all), so the
+ * tiles sum to gross.
  *
  * Every figure comes from the engine's own `StageResult` — nothing here
  * re-derives a percentage or converts a cadence, so a tile cannot disagree
- * with the section it names on /allocation.
+ * with the section it names on /allocation. Each tile carries its goal and how
+ * far off it is; costs and leftover goals are the household's, measured only.
  *
- * @param {import("@budget/engine").AllocationResult} result
+ * @param {AllocationResult} result
  * @param {{ stage: number }[]} lines
  * @param {AllocationContext} context
  */
 function buildBreakdown(result, lines, context) {
+  /** @param {Cents | null | undefined} cents */
+  const perPay = (cents) => (context.hasPrimaryPaySchedule ? (cents ?? null) : null);
   return ALLOCATION_SECTIONS.map((section) => {
     const stage = result.stages.find((s) => s.stage === section.stage) ?? null;
     return {
@@ -344,8 +326,8 @@ function buildBreakdown(result, lines, context) {
       label: section.name,
       perMonthCents: stage?.subtotalPerMonthCents ?? 0,
       // The engine already converted this subtotal with the same cadence.
-      // Nulling it when there is no primary pay schedule is the repo-wide
-      // convention for a per-pay figure with no period to be per.
+      // Nulling it when there is no pay schedule is the repo-wide convention
+      // for a per-pay figure with no period to be per.
       perPayCents: context.hasPrimaryPaySchedule ? stage?.subtotalPerPayCents ?? 0 : null,
       pctOfGross: stage?.actualPct ?? null,
       goalPct: stage?.goalPct ?? null,
@@ -353,10 +335,41 @@ function buildBreakdown(result, lines, context) {
       // the same distinction /allocation draws, so the two screens describe
       // one figure the same way.
       goalSource: stage?.goalSource ?? null,
+      goalPerMonthCents: stage?.goalPerMonthCents ?? null,
+      goalPerPayCents: perPay(stage?.goalPerPayCents),
+      // Goal minus actual; positive means short of the goal. Null without one.
+      goalGapPerMonthCents: stage?.goalGapPerMonthCents ?? null,
+      goalGapPerPayCents: perPay(stage?.goalGapPerPayCents),
+      // The sum of the lines that are short of their own goals (section B).
+      lineShortfallPerMonthCents: stage?.lineShortfallPerMonthCents ?? 0,
+      lineShortfallPerPayCents: perPay(stage?.lineShortfallPerPayCents ?? 0),
       fidelity: stage?.fidelity ?? null,
       lineCount: lines.filter((line) => line.stage === section.stage).length,
     };
   });
+}
+
+/**
+ * The household's notional leftover splits with what each comes to, split by
+ * the engine so the cents add back to the leftover. Per month and per pay are
+ * split separately rather than one converted from the other, so each total is
+ * exact; display only, nothing is transferred.
+ *
+ * @param {AllocationResult} result
+ * @param {AllocationContext} context
+ */
+function buildLeftoverSplits(result, context) {
+  const leftover = result.stages.find((s) => s.stage === 3) ?? null;
+  const perMonth = splitLeftover(leftover?.subtotalPerMonthCents ?? 0, context.leftoverSplits);
+  const perPay = context.hasPrimaryPaySchedule
+    ? splitLeftover(leftover?.subtotalPerPayCents ?? 0, context.leftoverSplits)
+    : null;
+  return perMonth.map((split, i) => ({
+    label: split.label,
+    share: split.share,
+    perMonthCents: split.cents,
+    perPayCents: perPay?.[i]?.cents ?? null,
+  }));
 }
 
 /**
@@ -416,7 +429,7 @@ export async function loadSetup(db, today) {
     db.query.people.findMany({ where: (p, { isNull }) => isNull(p.archivedAt), columns: { id: true } }),
     db.query.accounts.findMany({
       where: (a, { isNull }) => isNull(a.archivedAt),
-      columns: { id: true, isIncomeLanding: true },
+      columns: { id: true, isIncomeLanding: true, isSpending: true },
     }),
     db.query.paySchedules.findMany({
       where: (p, { isNull }) => isNull(p.archivedAt),
@@ -436,7 +449,10 @@ export async function loadSetup(db, today) {
       columns: { id: true },
     }),
     db.query.variableBudgets.findMany({ columns: { categoryId: true } }),
-    db.query.allocationPlans.findMany({ where: (p, { isNull }) => isNull(p.archivedAt), columns: { id: true } }),
+    db.query.allocationPlans.findMany({
+      where: (p, { isNull }) => isNull(p.archivedAt),
+      columns: { id: true, isInUse: true },
+    }),
     db.query.allocationVersions.findMany({
       where: (v, { inArray }) => inArray(v.status, ["active", "draft"]),
       columns: { planId: true, status: true },
@@ -449,6 +465,7 @@ export async function loadSetup(db, today) {
   ]);
 
   const hasLanding = accountRows.some((a) => a.isIncomeLanding);
+  const hasSpending = accountRows.some((a) => a.isSpending);
   const hasPrimary = scheduleRows.some((s) => s.isPrimary);
   const variantIds = new Set(variantRows.map((v) => v.id));
   const variantsWithLines = new Set(lineRows.map((l) => l.variantId).filter((id) => variantIds.has(id)));
@@ -457,10 +474,13 @@ export async function loadSetup(db, today) {
   const unconfirmed = billRows.filter((b) => !b.dueDateConfirmed).length;
   const budgeted = new Set(budgetRows.map((b) => b.categoryId));
   const categoriesWithBudget = categoryRows.filter((c) => budgeted.has(c.id)).length;
+  // Done means a plan is in use AND has been applied: a plan nobody uses
+  // divides nothing, and one never applied has told the bank nothing.
   const livePlanIds = new Set(planRows.map((p) => p.id));
+  const inUsePlanIds = new Set(planRows.filter((p) => p.isInUse).map((p) => p.id));
   const liveVersions = versionRows.filter((v) => livePlanIds.has(v.planId));
-  const hasActive = liveVersions.some((v) => v.status === "active");
-  const hasDraft = liveVersions.some((v) => v.status === "draft");
+  const hasActive = liveVersions.some((v) => v.status === "active" && inUsePlanIds.has(v.planId));
+  const hasUnapplied = liveVersions.some((v) => v.status === "draft" && inUsePlanIds.has(v.planId));
   const now = Date.now();
   const pendingInvite = inviteRows.some((i) => i.expiresAt.getTime() > now);
 
@@ -483,6 +503,16 @@ export async function loadSetup(db, today) {
         !hasLanding && accountRows.length > 0
           ? "None of your accounts is marked as the one income lands in, so no transfer can be told from money that stays put."
           : null,
+      optional: false,
+    },
+    {
+      key: "spending_account",
+      label: "Mark the account you spend from",
+      done: hasSpending,
+      href: "/accounts",
+      hint: hasSpending
+        ? null
+        : "Essentials and what's left over go to this account. Until you mark one, they stay in the account your pay lands in.",
       optional: false,
     },
     {
@@ -555,13 +585,16 @@ export async function loadSetup(db, today) {
     },
     {
       key: "allocation",
-      label: "Build an allocation plan and apply it",
+      label: "Make a plan for dividing your pay, and put it in use",
       done: hasActive,
       href: "/allocation",
-      hint:
-        !hasActive && hasDraft
-          ? "A plan is drafted but not applied — imported plans always land as drafts, because only you decide what the standing orders are."
-          : null,
+      hint: hasActive
+        ? null
+        : hasUnapplied
+          ? "Your plan hasn't been applied yet. Imported plans never apply themselves, because only you decide what the bank is told."
+          : planRows.length > 0
+            ? "You have a plan, but none is in use yet. Open it and press Use."
+            : null,
       optional: false,
     },
   );
@@ -600,50 +633,109 @@ export async function loadSetup(db, today) {
 /** @typedef {Awaited<ReturnType<typeof loadSetup>>} Setup */
 
 /**
- * The warning for standing transfers whose live figure has moved off what
- * was recorded at apply — or, when the pay cadence itself changed, the one
- * saying the record can no longer be compared at all.
+ * What the bank holds before the next change, when nothing has been recorded:
+ * today's in-force result, wrapped as a record so `compareWithBank` — the one
+ * comparison — can be reused unchanged. `from` is `on`, so it is never "set
+ * ahead". Not stored anywhere, and never read as a bank record.
  *
- * Only real standing orders are named. The income-landing account's
- * "transfer" is money that stays where it landed (tables/accounts.js), so a
- * change there is not a bank order anyone has to edit.
- *
- * @param {{
- *   comparison: AppliedComparison,
- *   live: import("@budget/engine").Transfer[],
- *   planName: string,
- *   versionNumber: number,
- *   payCadence: Cadence,
- *   nameOf: (accountId: string) => string,
- *   format: Awaited<ReturnType<typeof loadFormatters>>,
- * }} args
- * @returns {{ code: string, message: string } | null}
+ * @param {AllocationResult | null} result
+ * @param {{ on: IsoDate, payCadence: Cadence, hasPrimaryPaySchedule: boolean, grossPerMonthCents: Cents }} inputs
+ * @param {(accountId: string) => string} nameOf
+ * @returns {BankRecord}
  */
-function appliedDriftWarning({ comparison, live, planName, versionNumber, payCadence, nameOf, format }) {
-  const { snapshot } = comparison;
-  if (!snapshot) return null;
-  const which = `The ${planName} plan (v${versionNumber}) was applied on ${format.date(snapshot.appliedOn)}`;
-
-  if (comparison.status === "cadence_changed") {
-    return {
-      code: "applied_cadence_changed",
-      message: `${which} with ${CADENCE_PHRASES[snapshot.payCadence]} transfers, but the primary pay schedule is now ${CADENCE_PHRASES[payCadence]}. The amounts recorded then can't be compared to today's — re-apply the plan to record them.`,
-    };
-  }
-
-  const liveById = new Map(live.map((t) => [t.accountId, t]));
-  const appliedById = new Map(snapshot.transfers.map((t) => [t.accountId, t]));
-  const moved = (comparison.drift ?? []).filter((d) => {
-    if (d.deltaPerPayCents === 0) return false;
-    const stayedPut = (liveById.get(d.accountId)?.isNoOp ?? true) && (appliedById.get(d.accountId)?.isNoOp ?? true);
-    return !stayedPut;
-  });
-  if (moved.length === 0) return null;
-
-  const list = moved.map((d) => `${nameOf(d.accountId)} ${format.signedMoney(d.deltaPerPayCents)}`).join(", ");
+function baselineAsRecord(result, { on, payCadence, hasPrimaryPaySchedule, grossPerMonthCents }, nameOf) {
   return {
-    code: "transfers_drifted",
-    message: `${which}, and ${moved.length === 1 ? "one standing transfer has" : `${moved.length} standing transfers have`} moved since: ${list} per pay. Update ${moved.length === 1 ? "that bank order" : "those bank orders"}, or re-apply the plan to record the new amounts.`,
+    version: 1,
+    from: on,
+    planId: "",
+    versionId: "",
+    snapshot: {
+      version: 1,
+      payCadence,
+      hasPrimaryPaySchedule,
+      computedOn: on,
+      appliedOn: on,
+      grossPerMonthCents,
+      transfers: (result?.transfers ?? []).map((t) => ({
+        accountId: t.accountId,
+        accountName: nameOf(t.accountId),
+        perPayCents: t.perPayCents,
+        perMonthCents: t.perMonthCents,
+        isNoOp: t.isNoOp,
+      })),
+    },
+  };
+}
+
+// How far ahead "Coming up" looks for the income to change.
+const UPCOMING_CHANGE_DAYS = 60;
+
+/**
+ * The next date after `on`, within 60 days, on which the schedule resolves to a
+ * variant other than the one running on `on` — and what would change at the
+ * bank then. A date with no variant (a gap or an overlap) is not a change:
+ * nothing takes over there, so the scan carries on past it.
+ *
+ * Changes are that date's in-force allocation against what the bank holds by
+ * then, or with nothing recorded against what is in force on `on`. A variant with no plan in use
+ * says so (`plan: null`) and lists nothing.
+ *
+ * @param {import("@budget/schema").Db} db
+ * @param {{
+ *   on: IsoDate,
+ *   resolvedVariantId: string | null,
+ *   record: BankRecord | null,
+ *   baseline: Parameters<typeof baselineAsRecord>[1] & { result: AllocationResult | null },
+ *   nameOf: (accountId: string) => string,
+ * }} args
+ */
+async function loadUpcoming(db, { on, resolvedVariantId, record, baseline, nameOf }) {
+  const entries = await loadScheduleEntries(db);
+  const limit = addDaysIso(on, UPCOMING_CHANGE_DAYS);
+  // Resolution only changes where an entry starts or ends.
+  const boundaries = Array.from(
+    new Set(
+      entries
+        .flatMap((e) => [e.startsOn, e.endsOn])
+        .filter((d) => d !== null && d > on && d <= limit),
+    ),
+  ).sort();
+
+  /** @type {{ startsOn: IsoDate, variantId: string } | null} */
+  let change = null;
+  for (const date of boundaries) {
+    const variantId = resolveVariant(entries, /** @type {IsoDate} */ (date)).variantId;
+    if (variantId !== null && variantId !== resolvedVariantId) {
+      change = { startsOn: /** @type {IsoDate} */ (date), variantId };
+      break;
+    }
+  }
+  if (!change) return null;
+
+  const [variantRow, inForce] = await Promise.all([
+    db.query.incomeVariants.findFirst({ where: (v, { eq: eqCol }) => eqCol(v.id, change.variantId) }),
+    loadInForce(db, change.startsOn),
+  ]);
+  const { context, allocation } = inForce;
+  const live = allocation.plan ? allocation.result : null;
+
+  const base = bankRecordOn(record, change.startsOn) ?? baselineAsRecord(baseline.result, baseline, nameOf);
+  const comparison = live
+    ? compareWithBank({ record: base, live, payCadence: context.payCadence, on: change.startsOn, nameOf })
+    : null;
+  const changes = comparison?.changes ?? [];
+
+  return {
+    startsOn: change.startsOn,
+    variant: { id: change.variantId, name: variantRow?.name ?? null },
+    plan: allocation.plan ? { id: allocation.plan.id, name: allocation.plan.name } : null,
+    payCadence: context.payCadence,
+    // The cadence the "from" side of `changes` is in.
+    fromPayCadence: base.snapshot.payCadence,
+    // The household has told the bank about this very date, and nothing has
+    // moved since.
+    alreadySet: allocation.plan !== null && record?.from === change.startsOn && changes.length === 0,
+    changes,
   };
 }
 
@@ -664,24 +756,47 @@ export async function loadDashboard(db, on, { backupDir } = {}) {
   const allocation = await resolveActiveAllocation(db, context);
   const now = new Date();
 
-  const [accounts, billsPayload, netWorthPayload, goalsPayload, setup, draftVersion, activeLines, format, backups] =
-    await Promise.all([
-      loadAccountsWithBalances(db),
-      loadUpcomingBills(db, on),
-      loadNetWorth(db, { from: addDaysIso(on, -NET_WORTH_DAYS), to: on }),
-      loadGoals(db, { on, context, allocation }),
-      loadSetup(db, todayIso()),
-      allocation.plan ? findVersionByStatus(db, allocation.plan.id, "draft") : Promise.resolve(null),
-      allocation.version ? linesForVersion(db, allocation.version.id) : Promise.resolve([]),
-      loadFormatters(db),
-      backupDir ? getBackupStatus(db, now, backupDir) : Promise.resolve(null),
-    ]);
+  const [
+    accounts,
+    billsPayload,
+    netWorthPayload,
+    goalsPayload,
+    setup,
+    draftVersion,
+    planVariant,
+    format,
+    backups,
+    record,
+    allAccounts,
+    paySegments,
+  ] = await Promise.all([
+    loadAccountsWithBalances(db),
+    loadUpcomingBills(db, on),
+    loadNetWorth(db, { from: addDaysIso(on, -NET_WORTH_DAYS), to: on }),
+    loadGoals(db, { on, context, allocation }),
+    loadSetup(db, todayIso()),
+    allocation.plan ? findVersionByStatus(db, allocation.plan.id, "draft") : Promise.resolve(null),
+    allocation.plan
+      ? db.query.incomeVariants.findFirst({ where: (v, { eq: eqCol }) => eqCol(v.id, allocation.plan?.incomeVariantId ?? "") })
+      : Promise.resolve(null),
+    loadFormatters(db),
+    backupDir ? getBackupStatus(db, now, backupDir) : Promise.resolve(null),
+    readBankRecord(db),
+    // Archived ones too: a transfer to an account closed since is still named.
+    db.query.accounts.findMany({ columns: { id: true, name: true } }),
+    loadPaySegments(db),
+  ]);
+  const accountNameById = new Map(allAccounts.map((a) => [a.id, a.name]));
+  /** @param {string} accountId */
+  const nameOf = (accountId) => accountNameById.get(accountId) ?? "An archived account";
 
   // ---- cycle -------------------------------------------------------------
-  // Every date on the screen hangs off the primary pay schedule. Without one
-  // there is no cycle to report, so the banner says so rather than inventing
-  // a fortnight (phases/README.md "The one rule").
-  const resolvedCycle = context.paySchedule ? resolveCycle(context.paySchedule, on) : null;
+  // Every date on the screen hangs off the pay segments, so the banner stays
+  // right across a change of payday: a cycle that spans one runs from the last
+  // payday before it to the first after, and the neighbours step by the same
+  // rule. Without any pay schedule there is no cycle to report, so the banner
+  // says so rather than inventing a fortnight (phases/README.md "The one rule").
+  const resolvedCycle = resolveCycleAcross(paySegments, on);
   const cycle = resolvedCycle
     ? {
         cycleStart: resolvedCycle.cycleStart,
@@ -728,54 +843,58 @@ export async function loadDashboard(db, on, { backupDir } = {}) {
     ? equivalent(allocation.grossPerMonthCents, "monthly", context.payCadence)
     : null;
 
-  // What the bank was told when this version was applied, beside what the
-  // plan resolves to today. The live figure is still the one shown — it is
-  // what the plan says the order should be — and the recorded one rides along
-  // so the card can say quietly when the two have parted. Nothing here, or
-  // anywhere, writes a live figure into the record: re-applying is the only
-  // way to record new amounts (phases/08-allocation.md "What transfers are,
-  // and are not").
-  /** @type {AppliedComparison | null} */
-  const applied =
-    allocation.version && result
-      ? compareWithApplied(readAppliedSnapshot(allocation.version), result, context.payCadence)
-      : null;
-  const driftById = new Map((applied?.drift ?? []).map((d) => [d.accountId, d]));
-  const recorded = applied?.status === "recorded";
+  // What the bank was last told, beside what the plan resolves to today. The
+  // live figure is still the one shown; the recorded one rides along so the
+  // card can say quietly when the two have parted. Nothing here writes a live
+  // figure into the record: "Set at the bank" (POST /allocation/bank) is the
+  // only way to record new amounts.
+  /** @type {BankComparison | null} */
+  const bank = result
+    ? compareWithBank({ record, live: result, payCadence: context.payCadence, on, nameOf })
+    : null;
+  // Per-transfer drift is only meaningful when the record is in this cadence
+  // and already in effect. Same engine diff `compareWithBank` is built on.
+  const held = bankRecordOn(record, on);
+  const recorded = result !== null && held !== null && bank?.status === "recorded";
+  const driftById = new Map(
+    recorded ? diffAllocations(snapshotAsResult(held.snapshot, result), result).map((d) => [d.accountId, d]) : [],
+  );
   const transfers = (result?.transfers ?? []).map((t) => {
     const delta = driftById.get(t.accountId) ?? null;
     return {
       ...t,
-      // Null when nothing comparable was recorded (a version applied before
-      // amounts were, or one recorded at a different pay cadence). Zero, not
-      // null, for a destination the record simply did not have: the record is
-      // complete, so absent means no order existed.
+      // Null when nothing comparable was recorded (no record, a record in
+      // another pay cadence, or one that starts later). Zero, not null, for a
+      // destination the record simply did not have: the record is complete, so
+      // absent means no order existed.
       appliedPerPayCents: recorded ? (delta?.fromPerPayCents ?? 0) : null,
-      // live − applied, from the engine's own `diffAllocations`.
+      // live − recorded, from the engine's own `diffAllocations`.
       driftPerPayCents: recorded ? (delta?.deltaPerPayCents ?? 0) : null,
     };
   });
 
   const allocationPayload =
-    allocation.plan && allocation.version && result
+    allocation.plan && allocation.version && allocation.lines && result
       ? {
           versionId: allocation.version.id,
           version: allocation.version.version,
           planId: allocation.plan.id,
           planName: allocation.plan.name,
           incomeVariantId: allocation.plan.incomeVariantId,
+          variantName: planVariant?.name ?? null,
           grossPerMonthCents: allocation.grossPerMonthCents,
           grossPerPayCents,
           transfers,
-          // The recorded amounts' provenance. `status` is "not_recorded" for a
-          // version applied before amounts were stored, which shows no drift
-          // until the next apply records them.
+          // The bank record's provenance. `status` is "not_recorded" until
+          // someone applies a plan or presses Set at the bank, "set_ahead"
+          // when the only record starts after `on`.
           applied: {
-            status: applied?.status ?? "not_recorded",
-            appliedOn: applied?.snapshot?.appliedOn ?? null,
-            computedOn: applied?.snapshot?.computedOn ?? null,
-            payCadence: applied?.snapshot?.payCadence ?? null,
-            transfers: applied?.snapshot?.transfers ?? null,
+            status: bank?.status ?? "not_recorded",
+            appliedOn: bank?.recordedOn ?? null,
+            from: bank?.from ?? null,
+            computedOn: (held ?? record)?.snapshot.computedOn ?? null,
+            payCadence: (held ?? record)?.snapshot.payCadence ?? null,
+            transfers: (held ?? record)?.snapshot.transfers ?? null,
           },
           // The engine's own `StageResult`s, passed through untouched — they
           // already carry per-month, per-pay and per-week. Whether the pay
@@ -783,15 +902,21 @@ export async function loadDashboard(db, on, { backupDir } = {}) {
           // job to say; blanking them here only broke the engine's own type
           // for every component that takes an `AllocationResult`.
           stages: result.stages,
+          // The composed lines the result was computed from: the three the app
+          // builds (their ids are `HOUSEHOLD_LINE_IDS`) around the plan's own.
           // Stage, label and destination per line — what the flow diagram
           // needs to draw income -> stage -> account, the same shape
-          // /allocation draws it from.
-          lines: activeLines.map(serializeLine),
+          // /allocation draws it from. `resolvedLines[].lineId` matches `id`.
+          lines: allocation.lines,
           resolvedLines: result.lines,
           // What the hero card puts under the income figure — grouped here,
           // not in a component (phases/10-dashboard.md "No financial
           // arithmetic in dashboard components").
-          breakdown: buildBreakdown(result, activeLines, context),
+          breakdown: buildBreakdown(result, allocation.lines, context),
+          // The household's notional leftover splits and what each comes to.
+          leftoverSplits: buildLeftoverSplits(result, context),
+          // Always 0 now: leftover takes everything. Kept so a client reading
+          // it still gets a number.
           unallocatedPerMonthCents: result.unallocatedPerMonthCents,
           goodLifeFidelityCents: result.goodLifeFidelityCents,
           // What the plan leaves a month for non-essentials: the target less
@@ -806,6 +931,23 @@ export async function loadDashboard(db, on, { backupDir } = {}) {
           hasDraft: draftVersion !== null,
         }
       : null;
+
+  // What changes when the income does: only worth the work on a day the screen
+  // is showing as today's plan — the caller decides that; it is cheap enough to
+  // always send.
+  const upcoming = await loadUpcoming(db, {
+    on,
+    resolvedVariantId: context.resolvedVariantId,
+    record,
+    baseline: {
+      on,
+      payCadence: context.payCadence,
+      hasPrimaryPaySchedule: context.hasPrimaryPaySchedule,
+      grossPerMonthCents: allocation.grossPerMonthCents,
+      result,
+    },
+    nameOf,
+  });
 
   // ---- net worth ---------------------------------------------------------
   // Before `knownFrom` every total is a zero meaning "unknown", not "empty" —
@@ -887,42 +1029,19 @@ export async function loadDashboard(db, on, { backupDir } = {}) {
           },
     );
   }
-  // Over-allocation first, and from the engine's flag rather than from
-  // unallocated: a sweep stage absorbs a shortfall into negative lines and
-  // leaves unallocated at exactly zero, so checking that alone never fired for
-  // the plan most households have. A negative unallocated always ends a stage
-  // below zero, so the flag covers that case too — one warning per problem.
+  // Over-allocation first, and from the engine's flag: leftover takes
+  // everything, so the only way to commit more than the pay is a middle section
+  // that is itself too big, which ends the leftover below zero. Nothing is ever
+  // left unallocated any more, so there is no warning for that.
   const overAllocation = result?.overAllocation ?? null;
   if (overAllocation) {
     warnings.push({
       code: "over_allocated",
       message: overAllocatedMessage(overAllocation, format.money),
     });
-  } else if (result && result.unallocatedPerMonthCents > 0) {
-    warnings.push({
-      code: "unallocated",
-      message: "Some income is not allocated anywhere — it stays in the income account.",
-    });
   }
-  // A standing order that no longer says what the plan says is the next most
-  // actionable thing on the screen: it is money going to the wrong place
-  // every payday until someone edits it at the bank.
-  if (applied && allocation.plan && allocation.version && result) {
-    const accountNameById = new Map(accounts.map((a) => [a.id, a.name]));
-    const recordedNameById = new Map((applied.snapshot?.transfers ?? []).map((t) => [t.accountId, t.accountName]));
-    const drift = appliedDriftWarning({
-      comparison: applied,
-      live: result.transfers,
-      planName: allocation.plan.name,
-      versionNumber: allocation.version.version,
-      payCadence: context.payCadence,
-      // Today's name where the account is still live, the recorded one where
-      // it has been archived since.
-      nameOf: (id) => accountNameById.get(id) ?? recordedNameById.get(id) ?? "An archived account",
-      format,
-    });
-    if (drift) warnings.push(drift);
-  }
+  // Nothing here about orders to change at the bank: `bank` and `upcoming` have
+  // a card of their own, with the amounts and the button that settles them.
   // Next, because it is the one problem here that loses data rather than
   // misstating it.
   const backup = backups ? backupWarning(backups, now) : null;
@@ -930,7 +1049,7 @@ export async function loadDashboard(db, on, { backupDir } = {}) {
   if (allocationPayload?.hasDraft) {
     warnings.push({
       code: "unapplied_draft",
-      message: `The ${allocationPayload.planName} plan has an unapplied draft — the transfers below are still the active version's.`,
+      message: `Changes to the ${allocationPayload.planName} plan haven't been applied yet — the transfers below are still what's in use.`,
     });
   }
   if (allocation.warning) warnings.push(allocation.warning);
@@ -983,6 +1102,8 @@ export async function loadDashboard(db, on, { backupDir } = {}) {
     },
     variable: rollUpVariable(context),
     allocation: allocationPayload,
+    bank,
+    upcoming,
     accounts,
     netWorth,
     goals,

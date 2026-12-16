@@ -1,7 +1,7 @@
 import { useDeferredValue, useEffect, useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate } from "@tanstack/react-router";
-import { addDaysIso } from "@budget/engine";
+import { addDaysIso, payScheduleAt } from "@budget/engine";
 import {
   CalendarClockIcon,
   PencilIcon,
@@ -34,7 +34,7 @@ import {
   billsDueSoonQueryOptions,
   billsQueryOptions,
   costCategoriesQueryOptions,
-  paySchedulesQueryOptions,
+  paySegmentsQueryOptions,
   peopleQueryOptions,
 } from "@/lib/queries.js";
 import { readApiError } from "@/lib/api-error.js";
@@ -221,7 +221,7 @@ export function FixedCostsPage() {
 
   const accountsQuery = useQuery(accountsQueryOptions());
 
-  const payScheduleQuery = useQuery(paySchedulesQueryOptions());
+  const segmentsQuery = useQuery(paySegmentsQueryOptions());
 
   const summaryQuery = useQuery({
     queryKey: ["fixed-costs-summary", contributionWindow.from, contributionWindow.to],
@@ -239,8 +239,13 @@ export function FixedCostsPage() {
   const people = peopleQuery.data ?? [];
   const accounts = accountsQuery.data ?? [];
   const summary = summaryQuery.data ?? null;
-  const primarySchedule = (payScheduleQuery.data ?? []).find((s) => s.isPrimary) ?? null;
-  const payCadenceLabel = primarySchedule ? CADENCE_LABELS[primarySchedule.cadence] : null;
+  // The schedule in force on the day the figures start, so a change of payday
+  // shows the cadence the first transfer will use.
+  const paySchedule = useMemo(
+    () => (segmentsQuery.data ? payScheduleAt(segmentsQuery.data, today) : null),
+    [segmentsQuery.data, today],
+  );
+  const payCadenceLabel = paySchedule ? CADENCE_LABELS[paySchedule.cadence] : null;
   const dueSoonCount = dueSoonQuery.data?.length ?? 0;
   const warnings = summary?.warnings ?? [];
   const incomeLandingId = accounts.find((a) => a.isIncomeLanding)?.id ?? "";
@@ -368,12 +373,12 @@ export function FixedCostsPage() {
       return map;
     }
     // `billsContribution` only reads the schedule for its per-pay figure, so a
-    // placeholder is safe when no primary schedule is set — the same
+    // placeholder is safe when no pay schedule is set — the same
     // convention `computeContribution` uses on the server, and `perPayCents`
     // is discarded below in that case.
     /** @type {PaySchedule} */
-    const schedule = primarySchedule
-      ? { anchorDate: primarySchedule.anchorDate, cadence: primarySchedule.cadence }
+    const schedule = paySchedule
+      ? { anchorDate: paySchedule.anchorDate, cadence: paySchedule.cadence }
       : { anchorDate: contributionWindow.from, cadence: "monthly" };
     for (const draft of drafts) {
       const bill = draft.billId ? billsById.get(draft.billId) : null;
@@ -388,7 +393,7 @@ export function FixedCostsPage() {
       );
     }
     return map;
-  }, [tableEditing, drafts, serverFigures, billsById, contributionWindow, primarySchedule]);
+  }, [tableEditing, drafts, serverFigures, billsById, contributionWindow, paySchedule]);
 
   /**
    * The rows each category renders. At rest they come straight from the loaded
@@ -433,7 +438,7 @@ export function FixedCostsPage() {
       perMonthCents += row.figures.perMonthCents;
       perYearCents += row.figures.perYearCents;
     }
-    return { perPayCents: primarySchedule ? perPayCents : null, perMonthCents, perYearCents };
+    return { perPayCents: paySchedule ? perPayCents : null, perMonthCents, perYearCents };
   }
 
   const invalidRows = useMemo(

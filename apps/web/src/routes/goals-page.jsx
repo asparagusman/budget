@@ -850,7 +850,7 @@ export function GoalsPage() {
           <Stat
             label={`Allocated${cadenceLabel ? ` (${cadenceLabel})` : ""}`}
             value={<Money value={summary.totalAllocatedToGoalsPerPayCents} />}
-            hint={summary.allocationPlan ? `from the ${summary.allocationPlan.name} plan` : "No active allocation"}
+            hint={summary.allocationPlan ? `from the ${summary.allocationPlan.name} plan` : "No plan in use"}
           />
           <Stat
             tone={shortfall > 0 && summary.goalsWithDeadline > 0 ? "attention" : "default"}
@@ -934,7 +934,7 @@ export function GoalsPage() {
             ))}
           </div>
           <p className="px-1 text-xs text-text-subtle">
-            Contributions come from the active allocation
+            Contributions come from the plan in use
             {summary.allocationPlan ? ` (${summary.allocationPlan.name})` : ""}, matched by destination account. Goals
             never write back to it.{" "}
             <Tooltip>

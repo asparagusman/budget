@@ -125,8 +125,8 @@ takes an `.xlsx` export, parses it server-side, and shows every row it found gro
 will become. Nothing is written until you confirm; every row is individually deselectable; defects
 in the source workbook are flagged with an explanation rather than silently handled. The import is
 additive and idempotent — re-importing the same file matches on natural keys and updates rather
-than duplicating — and allocation plans land as **drafts**, because the app does not get to decide
-what your standing orders are.
+than duplicating. Allocation plans come in with their Save, Invest & Give lines only and are never
+put in use, because the app does not get to decide what your standing orders are.
 
 Afterwards it prints a reconciliation: every figure the spreadsheet held, beside what the app now
 computes, with the differences explained.

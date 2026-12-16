@@ -2,7 +2,7 @@ import { resolveVariant } from "@budget/engine";
 import { resolveVariantQuerySchema } from "@budget/schema";
 import { zValidator } from "@hono/zod-validator";
 import { Hono } from "hono";
-import { getPrimaryPayCadence, serializeVariant } from "../lib/income.js";
+import { loadPayScheduleLookup, serializeVariant } from "../lib/income.js";
 import { handleValidation } from "../lib/validation.js";
 
 /**
@@ -29,8 +29,6 @@ export function createIncomeRoutes({ db }) {
       // — both cases return `variantId: null` rather than picking a winner
       // (phases/05-income.md "Resolution rules").
       const resolution = resolveVariant(entries, on);
-      const payCadence = await getPrimaryPayCadence(db);
-
       let variant = null;
       if (resolution.variantId) {
         const row = await db.query.incomeVariants.findFirst({
@@ -41,7 +39,10 @@ export function createIncomeRoutes({ db }) {
             where: (l, { eq: eqCol }) => eqCol(l.variantId, row.id),
             orderBy: (l, { asc }) => [asc(l.sortOrder)],
           });
-          variant = serializeVariant(row, lines, payCadence);
+          // The cadence is the variant's own schedule's when it has one, so its
+          // per-pay totals agree with the payday it really arrives on.
+          const lookup = await loadPayScheduleLookup(db);
+          variant = serializeVariant(row, lines, lookup.forVariant(row)?.cadence ?? null);
         }
       }
 

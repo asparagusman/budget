@@ -1,6 +1,6 @@
 import { promisify } from "node:util";
 import { gunzip } from "node:zlib";
-import { allocationVersions, MIGRATION_JOURNAL, settings, users } from "@budget/schema";
+import { allocationVersions, MIGRATION_JOURNAL, PLAN_MODEL_BACKFILL, settings, users } from "@budget/schema";
 import { getTableColumns, getTableName, ne, sql } from "drizzle-orm";
 import { z } from "zod";
 import {
@@ -87,6 +87,21 @@ export function compareSchemaVersion(header) {
 }
 
 /**
+ * Whether a backup was taken before plans could be "in use". Its plan rows then
+ * carry no `is_in_use` key (or the table is missing from the file altogether),
+ * and arrive with the column's default of false: every plan idle, no spending
+ * account, no household goals. A backup from this version has the key on every
+ * row and is restored exactly as it was.
+ *
+ * @param {BackupFile["tables"]} tables
+ */
+function predatesPlanModel(tables) {
+  const plans = tables.allocation_plans;
+  if (!plans) return true;
+  return plans.length > 0 && !plans.some((row) => "is_in_use" in row);
+}
+
+/**
  * Swaps every backed-up table's rows for the backup's, inside `tx`.
  *
  * Tables are emptied together and refilled parents-first. Each table goes back
@@ -115,7 +130,19 @@ async function replaceHouseholdData(tx, tables) {
   for (const table of BACKED_UP_TABLES) {
     const name = getTableName(table);
     let rows = tables[name] ?? [];
-    if (table === settings) rows = rows.filter((row) => row.key !== BACKUP_STATUS_KEY);
+    if (table === settings) {
+      rows = rows.filter((row) => row.key !== BACKUP_STATUS_KEY);
+      // A cleared setting is the JSON value null. `jsonb_populate_recordset`
+      // reads that as SQL NULL, which the NOT NULL column refuses, so those
+      // rows go in separately.
+      for (const row of rows.filter((r) => r.value === null || r.value === undefined)) {
+        const updatedAt = typeof row.updated_at === "string" ? row.updated_at : new Date().toISOString();
+        await tx.execute(
+          sql`insert into settings (key, value, updated_at) values (${String(row.key)}, 'null'::jsonb, ${updatedAt}::timestamptz)`,
+        );
+      }
+      rows = rows.filter((row) => row.value !== null && row.value !== undefined);
+    }
     if (table === allocationVersions) {
       rows = rows.map((row) =>
         typeof row.created_by === "string" && !userIds.has(row.created_by) ? { ...row, created_by: null } : row,
@@ -132,6 +159,13 @@ async function replaceHouseholdData(tx, tables) {
     await tx.execute(
       sql`insert into ${sql.identifier(name)} (${columns}) select ${columns} from jsonb_populate_recordset(null::${sql.identifier(name)}, ${JSON.stringify(rows)}::jsonb)`,
     );
+  }
+
+  // The same statements the migration ran on the live database. They only fill
+  // what is still unset, and read the rows just loaded, so they belong inside
+  // this transaction: a failure rolls the whole restore back.
+  if (predatesPlanModel(tables)) {
+    for (const statement of PLAN_MODEL_BACKFILL) await tx.execute(sql.raw(statement));
   }
 }
 

@@ -23,6 +23,29 @@ const INCOME_LANDING_CONFLICT = {
   },
 };
 
+const SPENDING_CONFLICT = {
+  error: {
+    code: "spending_conflict",
+    message: "Another account is already the spending account.",
+  },
+};
+
+/**
+ * One account can't both receive the pay and be where essentials and leftover
+ * go: the spending account exists to be somewhere other than the landing one.
+ * The flag being set wins; the request is refused and the account is named.
+ *
+ * @param {{ name: string, isIncomeLanding: boolean, isSpending: boolean }} next the flags the account would end up with
+ * @param {{ isIncomeLanding?: boolean, isSpending?: boolean }} asked the flags the request sets
+ */
+function bothFlagsError(next, asked) {
+  if (!(next.isIncomeLanding && next.isSpending)) return null;
+  const message = asked.isSpending
+    ? `"${next.name}" is the income-landing account, so it can't also be the spending account. Choose a different account.`
+    : `"${next.name}" is the spending account, so it can't also be the income-landing account. Choose a different account.`;
+  return { error: { code: "landing_and_spending", message } };
+}
+
 /**
  * `external` accounts receive transfers and never hold a balance or a
  * growth assumption — a semantic rule, not a shape rule, so it's checked
@@ -73,6 +96,7 @@ export function createAccountsRoutes({ db }) {
           type: account.type,
           institution: account.institution,
           isIncomeLanding: account.isIncomeLanding,
+          isSpending: account.isSpending,
           annualGrowthRate: account.annualGrowthRate,
           sortOrder: account.sortOrder,
           latestBalance: await latestBalanceFor(db.query.balanceSnapshots, account.id),
@@ -109,9 +133,19 @@ export function createAccountsRoutes({ db }) {
         return c.json({ error: { code: "invalid_account", message: externalError } }, 400);
       }
 
-      // Pre-check for a friendly message; the partial unique index on
-      // accounts.is_income_landing is the actual guarantee under a race. Live
-      // rows only, matching that index.
+      const bothFlags = bothFlagsError(data, data);
+      if (bothFlags) return c.json(bothFlags, 400);
+
+      // Pre-check for a friendly message; the partial unique indexes on
+      // accounts.is_income_landing and is_spending are the actual guarantee
+      // under a race. Live rows only, matching those indexes.
+      if (data.isSpending) {
+        const existing = await db.$count(
+          accounts,
+          and(eq(accounts.isSpending, true), isNull(accounts.archivedAt)),
+        );
+        if (existing > 0) return c.json(SPENDING_CONFLICT, 400);
+      }
       if (data.isIncomeLanding) {
         const existing = await db.$count(
           accounts,
@@ -134,7 +168,7 @@ export function createAccountsRoutes({ db }) {
 
         return c.json({ account }, 201);
       } catch (err) {
-        if (isUniqueViolation(err)) return c.json(INCOME_LANDING_CONFLICT, 400);
+        if (isUniqueViolation(err)) return c.json(data.isSpending ? SPENDING_CONFLICT : INCOME_LANDING_CONFLICT, 400);
         throw err;
       }
     })
@@ -186,6 +220,30 @@ export function createAccountsRoutes({ db }) {
         return c.json({ error: { code: "invalid_account", message: externalError } }, 400);
       }
 
+      const bothFlags = bothFlagsError(
+        {
+          name: data.name ?? current.name,
+          isIncomeLanding: data.isIncomeLanding ?? current.isIncomeLanding,
+          isSpending: data.isSpending ?? current.isSpending,
+        },
+        data,
+      );
+      if (bothFlags) return c.json(bothFlags, 400);
+
+      if (data.isSpending) {
+        if (current.archivedAt) {
+          return c.json(
+            { error: { code: "archived", message: "An archived account can't be the spending account." } },
+            400,
+          );
+        }
+        const existing = await db.$count(
+          accounts,
+          and(eq(accounts.isSpending, true), isNull(accounts.archivedAt), ne(accounts.id, id)),
+        );
+        if (existing > 0) return c.json(SPENDING_CONFLICT, 400);
+      }
+
       if (data.isIncomeLanding) {
         // The index no longer covers archived rows, so it would let an archived
         // account hold the flag beside a live one.
@@ -218,7 +276,7 @@ export function createAccountsRoutes({ db }) {
 
         return c.json({ account: updated });
       } catch (err) {
-        if (isUniqueViolation(err)) return c.json(INCOME_LANDING_CONFLICT, 400);
+        if (isUniqueViolation(err)) return c.json(data.isSpending ? SPENDING_CONFLICT : INCOME_LANDING_CONFLICT, 400);
         throw err;
       }
     })
@@ -227,9 +285,9 @@ export function createAccountsRoutes({ db }) {
     // allocation line, goal or snapshot must stay resolvable so historic
     // records keep rendering a name (phases/04-accounts-people.md).
     //
-    // Archiving the income-landing account also gives up the flag, for the
-    // reason pay-schedules.js gives for the primary flag: left set, it blocked
-    // every other account from taking it from a row nobody could see.
+    // Archiving the income-landing or spending account also gives up the flag,
+    // for the reason pay-schedules.js gives for the primary flag: left set, it
+    // blocked every other account from taking it from a row nobody could see.
     .delete("/:id", async (c) => {
       const id = c.req.param("id");
       const current = await db.query.accounts.findFirst({
@@ -237,7 +295,7 @@ export function createAccountsRoutes({ db }) {
       });
       const [archived] = await db
         .update(accounts)
-        .set({ archivedAt: new Date(), isIncomeLanding: false })
+        .set({ archivedAt: new Date(), isIncomeLanding: false, isSpending: false })
         .where(and(eq(accounts.id, id), isNull(accounts.archivedAt)))
         .returning();
       if (!archived) {
@@ -248,7 +306,10 @@ export function createAccountsRoutes({ db }) {
         action: "account.archive",
         entityType: "account",
         entityId: id,
-        metadata: { wasIncomeLanding: current?.isIncomeLanding ?? false },
+        metadata: {
+          wasIncomeLanding: current?.isIncomeLanding ?? false,
+          wasSpending: current?.isSpending ?? false,
+        },
       });
       return c.json({ ok: true });
     })

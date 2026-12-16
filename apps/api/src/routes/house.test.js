@@ -1,3 +1,5 @@
+import { allocationLines, allocationPlans, allocationVersions } from "@budget/schema";
+import { eq } from "drizzle-orm";
 import { Hono } from "hono";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createTestDb } from "../test/db.js";
@@ -122,6 +124,54 @@ describe("GET /house with settings", () => {
     ]);
     const deposit = body.options.lines.find((/** @type {any} */ l) => l.label === "House deposit");
     expect(deposit.perMonthCents).toBe(80_000);
+  });
+
+  it("uses the plan in use when the variant has two, and the other one when that changes", async () => {
+    const OTHER = "10000000-0000-4000-8000-0000000009a1";
+    const OTHER_VERSION = "10000000-0000-4000-8000-0000000009a2";
+    await send("PUT", "/house/settings", SETTINGS);
+    // Both plans have an applied version; only one is in use. The other is
+    // created first, so a lookup that takes the first plan for the variant by
+    // creation order would pick it.
+    await db.insert(allocationPlans).values({ id: OTHER, name: "Other plan", incomeVariantId: ID.usual, isInUse: false });
+    await db.insert(allocationVersions).values({
+      id: OTHER_VERSION,
+      planId: OTHER,
+      version: 1,
+      status: "active",
+      activatedAt: new Date("2025-12-01T00:00:00Z"),
+    });
+    await db.insert(allocationLines).values({
+      versionId: OTHER_VERSION,
+      stage: 2,
+      label: "Other line",
+      basis: "pct_of_gross",
+      value: 5,
+      accountId: ID.mojo,
+      sortOrder: 0,
+    });
+    try {
+      const first = await send("GET", `/house?on=${ON}`);
+      expect(first.body.live.plan.id).toBe(ID.plan);
+      expect(first.body.options.lines.map((/** @type {any} */ l) => l.label)).toEqual(["Mojo", "House deposit"]);
+
+      await db.update(allocationPlans).set({ isInUse: false }).where(eq(allocationPlans.id, ID.plan));
+      await db.update(allocationPlans).set({ isInUse: true }).where(eq(allocationPlans.id, OTHER));
+      const second = await send("GET", `/house?on=${ON}`);
+      expect(second.body.live.plan.id).toBe(OTHER);
+      expect(second.body.options.lines.map((/** @type {any} */ l) => l.label)).toEqual(["Other line"]);
+
+      // Nothing in use for the variant: no plan, and the warning says why.
+      await db.update(allocationPlans).set({ isInUse: false }).where(eq(allocationPlans.id, OTHER));
+      const none = await send("GET", `/house?on=${ON}`);
+      expect(none.body.live.plan).toBeNull();
+      expect(none.body.options.lines).toEqual([]);
+      const warning = none.body.warnings.find((/** @type {any} */ w) => w.code === "no_plan_for_variant");
+      expect(warning.message).toContain("No plan is in use");
+    } finally {
+      await db.delete(allocationPlans).where(eq(allocationPlans.id, OTHER));
+      await db.update(allocationPlans).set({ isInUse: true }).where(eq(allocationPlans.id, ID.plan));
+    }
   });
 
   it("gives each cash account its balance and what today's allocation sends it", async () => {

@@ -134,6 +134,8 @@ const PROJECTIONS = [
   ["Mojo", 9500, null, 0.0041],
 ];
 
+const NO_MOVE = "Income + Bills (No move required)";
+
 /**
  * One allocation plan sheet. Stages are separated by "Subtotal"/"Remaining"
  * rows rather than by fixed row numbers, so `extraStage2` can add a row to
@@ -146,9 +148,10 @@ const PROJECTIONS = [
  *   grossPerMonth: number,
  *   grossPerPay: number,
  *   extraStage2?: CellValue[],
+ *   essentialsDestination?: string,
  * }} spec
  */
-function planSheet({ title, incomeRow, grossPerMonth, grossPerPay, extraStage2 }) {
+function planSheet({ title, incomeRow, grossPerMonth, grossPerPay, extraStage2, essentialsDestination = NO_MOVE }) {
   /** @type {CellValue[][]} */
   const rows = [
     [title],
@@ -165,7 +168,7 @@ function planSheet({ title, incomeRow, grossPerMonth, grossPerPay, extraStage2 }
     // Stage 1: the two totals carried in from the other sheets. The app makes
     // that explicit as a basis; the spreadsheet only implied it by position.
     ["Stage 1", "Fixed", null, null, 2636.67, null, null, null, null, null, "Income + Bills (No move required)"],
-    [null, "Variable", null, null, 1600, null, null, null, null, null, "Income + Bills (No move required)"],
+    [null, "Variable", null, null, 1600, null, null, null, null, null, essentialsDestination],
     [null, "Subtotal", null, null, 4236.67],
     [null, "Remaining", null, null, 7030],
     ["Stage 2", "Mojo", 10, null, 1126.67, null, null, 10, null, null, "to ubank (Mojo)"],
@@ -192,9 +195,14 @@ function planSheet({ title, incomeRow, grossPerMonth, grossPerPay, extraStage2 }
  * zip bytes, and the parser's file hash is meant to be a property of the
  * WORKBOOK, not of the moment it was written.
  *
+ * `essentialsDestination` is where every plan sheet's Stage 1 "Variable" row
+ * says essentials go; by default it is the no-move account, as the real
+ * workbook has it.
+ *
+ * @param {{ essentialsDestination?: string }} [options]
  * @returns {Promise<Buffer>}
  */
-export async function makeFixtureWorkbook() {
+export async function makeFixtureWorkbook({ essentialsDestination } = {}) {
   const workbook = new ExcelJS.Workbook();
 
   addSheet(workbook, "Income", INCOME);
@@ -205,24 +213,25 @@ export async function makeFixtureWorkbook() {
   addSheet(
     workbook,
     "Income Division",
-    planSheet({ title: "Phase 1I", incomeRow: INCOME_TOTAL_ROWS.usual, grossPerMonth: 11266.67, grossPerPay: 5200 }),
+    planSheet({ essentialsDestination, title: "Phase 1I", incomeRow: INCOME_TOTAL_ROWS.usual, grossPerMonth: 11266.67, grossPerPay: 5200 }),
   );
   // These two both point at the high-leave income row, and both carry the
   // same in-sheet title — the workbook's own copy-paste, preserved.
   addSheet(
     workbook,
     "PL (Gov)",
-    planSheet({ title: "Phase 1I", incomeRow: INCOME_TOTAL_ROWS.govHigh, grossPerMonth: 6716.67, grossPerPay: 3100 }),
+    planSheet({ essentialsDestination, title: "Phase 1I", incomeRow: INCOME_TOTAL_ROWS.govHigh, grossPerMonth: 6716.67, grossPerPay: 3100 }),
   );
   addSheet(
     workbook,
     "PL (Torch)",
-    planSheet({ title: "Phase 1I", incomeRow: INCOME_TOTAL_ROWS.govHigh, grossPerMonth: 5200, grossPerPay: 2400 }),
+    planSheet({ essentialsDestination, title: "Phase 1I", incomeRow: INCOME_TOTAL_ROWS.govHigh, grossPerMonth: 5200, grossPerPay: 2400 }),
   );
   addSheet(
     workbook,
     "PL Balanced",
     planSheet({
+      essentialsDestination,
       title: "Phase 1B",
       incomeRow: INCOME_TOTAL_ROWS.balanced,
       grossPerMonth: 5958.33,

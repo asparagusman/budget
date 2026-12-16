@@ -1,21 +1,31 @@
 import {
   addDaysIso,
+  composeAllocationLines,
   computeAllocation,
   diffAllocations,
   equivalent,
+  householdStageGoals,
   mustAt,
   mustGet,
   resolveVariant,
 } from "@budget/engine";
-import { allocationLines, allocationStageGoals, allocationVersions, appliedSnapshotSchema } from "@budget/schema";
-import { and, desc, eq } from "drizzle-orm";
+import {
+  allocationLines,
+  allocationPlans,
+  allocationVersions,
+  appliedSnapshotSchema,
+  incomeVariants,
+  leftoverSplitSchema,
+} from "@budget/schema";
+import { and, desc, eq, inArray, isNull, ne } from "drizzle-orm";
+import { snapshotAsResult, writeBankRecord } from "./bank.js";
 import { computeContribution, projectActiveBills } from "./bills.js";
 import { todayIso } from "./dates.js";
-import { computeVariantTotals, getPrimaryPaySchedule } from "./income.js";
+import { computeVariantTotals, payScheduleForVariant, payScheduleOn } from "./income.js";
 import { summarizeVariableCosts } from "./variable-costs.js";
 
-/** @import { AllocationLine, AllocationResult, Cadence, Cents, IsoDate, Transfer } from "@budget/engine" */
-/** @import { AppliedSnapshot } from "@budget/schema" */
+/** @import { AllocationLine, AllocationResult, Cadence, Cents, IsoDate } from "@budget/engine" */
+/** @import { AppliedSnapshot, BankRecord } from "@budget/schema" */
 
 /**
  * @typedef {{
@@ -32,17 +42,9 @@ import { summarizeVariableCosts } from "./variable-costs.js";
  * }} StoredAllocationLine An `allocation_lines` row as Drizzle returns it.
  *
  * `category` is still on the row and is deliberately never read — see the
- * column's own comment in packages/schema/src/tables/allocation.js. The three
- * fixed sections replaced it.
- */
-
-/**
- * @typedef {{
- *   id: string,
- *   versionId: string,
- *   stage: number,
- *   goalPct: number,
- * }} StoredAllocationStageGoal An `allocation_stage_goals` row.
+ * column's own comment in packages/schema/src/tables/allocation.js. Rows at
+ * stage 1 and 3 are old history: a plan holds its middle section (stage 2)
+ * only, and the rest is built on every compute.
  */
 
 /**
@@ -56,12 +58,16 @@ import { summarizeVariableCosts } from "./variable-costs.js";
  *   createdBy: string | null,
  *   createdAt: Date,
  *   activatedAt: Date | null,
+ *   discardedAt: Date | null,
+ *   revision: number,
  *   appliedSnapshot?: unknown,
  * }} StoredAllocationVersion
  *
  * `appliedSnapshot` is raw jsonb — read it through `readAppliedSnapshot`,
  * never directly.
  */
+
+/** @typedef {import("@budget/schema").Db | import("@budget/schema").Tx} DbOrTx */
 
 // Four years, and the number is load-bearing. `billsContribution`
 // annualises a window as `total * 365.25 / days`, which only divides exactly
@@ -87,34 +93,87 @@ import { summarizeVariableCosts } from "./variable-costs.js";
 // the conservative direction.
 const FIXED_COST_WINDOW_DAYS = 1461;
 
+// What the household's goals read as before anyone has set them.
+const DEFAULT_COSTS_GOAL_PCT = 50;
+const DEFAULT_LEFTOVER_GOAL_PCT = 10;
+
+/**
+ * The household's cost and leftover goals and the notional leftover splits,
+ * from settings. A key that was never written falls back to the default; a key
+ * written as null is a goal the household cleared, and stays cleared.
+ *
+ * @param {DbOrTx} db
+ */
+async function loadHouseholdPlanSettings(db) {
+  const rows = await db.query.settings.findMany({
+    where: (s, { inArray: inArrayCol }) => inArrayCol(s.key, ["costsGoalPct", "leftoverGoalPct", "leftoverSplits"]),
+  });
+  const byKey = new Map(rows.map((r) => [r.key, r.value]));
+
+  /**
+   * @param {string} key
+   * @param {number} fallback
+   * @returns {number | null}
+   */
+  const goal = (key, fallback) => {
+    if (!byKey.has(key)) return fallback;
+    const value = byKey.get(key);
+    return typeof value === "number" ? value : null;
+  };
+
+  const splits = leftoverSplitSchema.array().safeParse(byKey.get("leftoverSplits"));
+  return {
+    costsGoalPct: goal("costsGoalPct", DEFAULT_COSTS_GOAL_PCT),
+    leftoverGoalPct: goal("leftoverGoalPct", DEFAULT_LEFTOVER_GOAL_PCT),
+    leftoverSplits: splits.success ? splits.data : [],
+  };
+}
+
 /**
  * Everything `AllocationInput` needs except the plan's own gross and lines —
  * assembled from the phases that own each figure, never recomputed here
  * (phases/08-allocation.md "/allocation/compute": "It computes nothing
  * itself").
  *
- * `payCadence` falls back to monthly when no primary pay schedule is set,
- * with a warning, rather than failing the whole request: the per-month
- * figures are still true and the screen stays usable. Same convention as
- * income's "no primary pay schedule -> per-pay is null", except the engine
- * has no null cadence to hand it.
+ * The pay schedule comes from `variantId` when one is given (previewing a
+ * variant on the payday it would really arrive on), else from the variant the
+ * schedule resolves for `on`, else from whatever payday is ours on `on`.
+ * `variantId` on the result is the variant that choice was made for.
+ *
+ * `payCadence` falls back to monthly when no pay schedule exists, with a
+ * warning, rather than failing the whole request: the per-month figures are
+ * still true and the screen stays usable. Same convention as income's "no pay
+ * schedule -> per-pay is null", except the engine has no null cadence to hand
+ * it.
  *
  * @param {import("@budget/schema").Db} db
  * @param {IsoDate} on
+ * @param {{ variantId?: string | null }} [options]
  */
-export async function loadAllocationContext(db, on) {
+export async function loadAllocationContext(db, on, { variantId = null } = {}) {
   const window = { from: on, to: addDaysIso(on, FIXED_COST_WINDOW_DAYS) };
 
-  const [paySchedule, landingAccount, scheduleRows, variableSummary, projected] = await Promise.all([
-    getPrimaryPaySchedule(db),
+  const [landingAccount, spendingAccount, scheduleRows, variableSummary, projected, household] = await Promise.all([
     db.query.accounts.findFirst({
       where: (a, { and: andCol, eq: eqCol, isNull: isNullCol }) =>
         andCol(eqCol(a.isIncomeLanding, true), isNullCol(a.archivedAt)),
     }),
+    db.query.accounts.findFirst({
+      where: (a, { and: andCol, eq: eqCol, isNull: isNullCol }) =>
+        andCol(eqCol(a.isSpending, true), isNullCol(a.archivedAt)),
+    }),
     db.query.variantSchedule.findMany({}),
     summarizeVariableCosts(db, on),
     projectActiveBills(db, window),
+    loadHouseholdPlanSettings(db),
   ]);
+
+  const resolution = resolveVariant(
+    scheduleRows.map((row) => ({ variantId: row.variantId, startsOn: row.startsOn, endsOn: row.endsOn })),
+    on,
+  );
+  const payVariantId = variantId ?? resolution.variantId;
+  const paySchedule = payVariantId ? await payScheduleForVariant(db, payVariantId) : await payScheduleOn(db, on);
 
   /** @type {{ code: string, message: string }[]} */
   const warnings = [];
@@ -130,15 +189,17 @@ export async function loadAllocationContext(db, on) {
       message: "No account is flagged as income landing — mark one in Accounts before allocating.",
     });
   }
+  if (!spendingAccount) {
+    warnings.push({
+      code: "no_spending_account",
+      message:
+        "No account is flagged as the spending account — essentials and the leftover stay in the income-landing account until you mark one in Accounts.",
+    });
+  }
   // Only the bill warnings that name a real problem with the data; a missing
   // pay schedule is already covered above, and variable-cost budget gaps
   // reach the operator on their own screen.
   warnings.push(...projected.warnings.map((w) => ({ code: w.code, message: w.message })));
-
-  const resolution = resolveVariant(
-    scheduleRows.map((row) => ({ variantId: row.variantId, startsOn: row.startsOn, endsOn: row.endsOn })),
-    on,
-  );
 
   const fixedContribution = computeContribution(projected.allInstances, window, paySchedule);
 
@@ -149,13 +210,18 @@ export async function loadAllocationContext(db, on) {
     payCadence: /** @type {Cadence} */ (paySchedule?.cadence ?? "monthly"),
     hasPrimaryPaySchedule: paySchedule !== null,
     incomeLandingAccountId: landingAccount?.id ?? null,
+    spendingAccountId: spendingAccount?.id ?? null,
+    costsGoalPct: household.costsGoalPct,
+    leftoverGoalPct: household.leftoverGoalPct,
+    leftoverSplits: household.leftoverSplits,
+    variantId: payVariantId,
     fixedTotalPerMonthCents: fixedContribution.perMonthCents,
     // The same `computeContribution` call the monthly figure above comes from,
     // exposed rather than recomputed: the dashboard reports a per-pay bills
     // contribution and must show the cent /costs/fixed shows
     // (phases/10-dashboard.md "The dashboard computes nothing"). Null when no
-    // primary pay schedule is set, the repo-wide convention for a per-pay
-    // figure with no cadence to express it in.
+    // pay schedule is set, the repo-wide convention for a per-pay figure with
+    // no cadence to express it in.
     fixedTotalPerPayCents: fixedContribution.perPayCents,
     variableEssentialsPerMonthCents: variableSummary.essentialPerMonthCents,
     variableNonEssentialPerMonthCents: variableSummary.nonEssentialPerMonthCents,
@@ -187,6 +253,26 @@ export async function variantGrossPerMonthCents(db, variantId) {
   return computeVariantTotals(lines, null).totalCents.perMonth;
 }
 
+const INJECTED_BASES = /** @type {const} */ (["from_fixed_costs", "from_variable_essentials"]);
+
+/** @param {AllocationLine["basis"]} basis */
+export function isInjectedBasis(basis) {
+  return /** @type {readonly string[]} */ (INJECTED_BASES).includes(basis);
+}
+
+/**
+ * The rows a plan actually holds: its middle section. Old rows at stage 1 and 3
+ * (and anything carrying an injected basis) stay in the table as history and
+ * are never read as part of a plan.
+ *
+ * @template {{ stage: number, basis: AllocationLine["basis"] }} T
+ * @param {T[]} rows
+ * @returns {T[]}
+ */
+export function middleLineRows(rows) {
+  return rows.filter((row) => row.stage === 2 && !isInjectedBasis(row.basis));
+}
+
 /**
  * Stored rows -> the engine's pure `AllocationLine` shape, in evaluation
  * order (stage, then the operator's own ordering within it).
@@ -209,6 +295,24 @@ export function toEngineLines(rows) {
 }
 
 /**
+ * The full list the engine divides: the plan's middle lines with the fixed
+ * costs, essentials and leftover lines built around them.
+ *
+ * @param {AllocationContext} context
+ * @param {StoredAllocationLine[]} lineRows
+ * @returns {AllocationLine[]}
+ */
+export function versionLines(context, lineRows) {
+  return composeAllocationLines({
+    middleLines: toEngineLines(middleLineRows(lineRows)),
+    // Guarded by the caller, which refuses the request when no account is
+    // flagged — an empty string here would silently invent a destination.
+    incomeLandingAccountId: /** @type {string} */ (context.incomeLandingAccountId),
+    spendingAccountId: context.spendingAccountId,
+  });
+}
+
+/**
  * @param {StoredAllocationLine} row
  */
 export function serializeLine(row) {
@@ -226,20 +330,16 @@ export function serializeLine(row) {
 }
 
 /**
- * @param {StoredAllocationStageGoal} row
- */
-export function serializeStageGoal(row) {
-  return { stage: row.stage, goalPct: row.goalPct };
-}
-
-/**
  * Timestamps go out as ISO strings rather than `Date`s: the RPC client reads
  * these back off `res.json()`, where a Date has already become a string
  * anyway — sending one keeps the type honest about what actually arrives.
  *
+ * Only the middle lines go out: the editor must never see, or save back, the
+ * old stage 1 and 3 rows.
+ *
  * @param {StoredAllocationVersion} version
  * @param {StoredAllocationLine[]} lineRows
- * @param {{ createdByName?: string | null, stageGoalRows?: StoredAllocationStageGoal[] }} [extra]
+ * @param {{ createdByName?: string | null }} [extra]
  */
 export function serializeVersion(version, lineRows, extra = {}) {
   return {
@@ -253,15 +353,18 @@ export function serializeVersion(version, lineRows, extra = {}) {
     createdByName: extra.createdByName ?? null,
     createdAt: version.createdAt.toISOString(),
     activatedAt: version.activatedAt ? version.activatedAt.toISOString() : null,
-    lines: lineRows.map(serializeLine),
-    // Sent with the lines, always — the editor hydrates its section goals from
-    // the same response it hydrates its rows from. Defaults to empty rather
-    // than being omitted so a caller never has to distinguish "this version
-    // has no section goals" from "this response didn't say".
-    stageGoals: (extra.stageGoalRows ?? []).map(serializeStageGoal),
+    // Set when a draft with edits was thrown away; the history marks it and
+    // offers Restore.
+    discardedAt: version.discardedAt ? version.discardedAt.toISOString() : null,
+    // Counts saves of a draft; a save sends the one it started from.
+    revision: version.revision,
+    lines: [...middleLineRows(lineRows)]
+      .sort((a, b) => a.sortOrder - b.sortOrder || a.label.localeCompare(b.label))
+      .map(serializeLine),
     // What the standing transfers were set to when this version was applied.
-    // Null for a draft and for a version applied before amounts were
-    // recorded — "not recorded", never a recomputation passed off as one.
+    // Null for a draft, for a version applied while its variant wasn't running,
+    // and for one applied before amounts were recorded — "not recorded", never
+    // a recomputation passed off as one.
     applied: readAppliedSnapshot(version),
   };
 }
@@ -270,26 +373,26 @@ export function serializeVersion(version, lineRows, extra = {}) {
  * The engine call, and the only place in `apps/api` that makes it. Returns
  * `AllocationResult` verbatim — no post-processing, no arithmetic of its own
  * (phases/08-allocation.md: "No allocation arithmetic exists outside
- * packages/engine").
+ * packages/engine"). The cost and leftover goals are the household's.
  *
  * @param {AllocationContext} context
  * @param {Cents} grossPerMonthCents
  * @param {StoredAllocationLine[]} lineRows
- * @param {StoredAllocationStageGoal[]} [stageGoalRows]
  * @returns {AllocationResult}
  */
-export function computeVersionAllocation(context, grossPerMonthCents, lineRows, stageGoalRows = []) {
+export function computeVersionAllocation(context, grossPerMonthCents, lineRows) {
   return computeAllocation({
     grossPerMonthCents,
     payCadence: context.payCadence,
     fixedTotalPerMonthCents: context.fixedTotalPerMonthCents,
     variableEssentialsPerMonthCents: context.variableEssentialsPerMonthCents,
     variableNonEssentialPerMonthCents: context.variableNonEssentialPerMonthCents,
-    // Guarded by the caller, which refuses the request when no account is
-    // flagged — an empty string here would silently invent a destination.
     incomeLandingAccountId: /** @type {string} */ (context.incomeLandingAccountId),
-    lines: toEngineLines(lineRows),
-    stageGoals: stageGoalRows.map(serializeStageGoal),
+    lines: versionLines(context, lineRows),
+    stageGoals: householdStageGoals({
+      costsGoalPct: context.costsGoalPct,
+      leftoverGoalPct: context.leftoverGoalPct,
+    }),
   });
 }
 
@@ -312,6 +415,11 @@ export function serializeInputs(context, grossPerMonthCents) {
     variableEssentialsPerMonthCents: context.variableEssentialsPerMonthCents,
     variableNonEssentialPerMonthCents: context.variableNonEssentialPerMonthCents,
     incomeLandingAccountId: context.incomeLandingAccountId,
+    spendingAccountId: context.spendingAccountId,
+    costsGoalPct: context.costsGoalPct,
+    leftoverGoalPct: context.leftoverGoalPct,
+    leftoverSplits: context.leftoverSplits,
+    variantId: context.variantId,
     resolvedVariantId: context.resolvedVariantId,
     resolutionDiagnostics: context.resolutionDiagnostics,
     fixedCostWindow: context.window,
@@ -324,13 +432,6 @@ const BASES_NEEDING_VALUE = /** @type {const} */ ([
   "fixed_amount",
   "sweep",
 ]);
-
-const INJECTED_BASES = /** @type {const} */ (["from_fixed_costs", "from_variable_essentials"]);
-
-/** @param {AllocationLine["basis"]} basis */
-export function isInjectedBasis(basis) {
-  return /** @type {readonly string[]} */ (INJECTED_BASES).includes(basis);
-}
 
 /**
  * Whether a line's `value` is required, and what it must look like, depends
@@ -359,91 +460,241 @@ export function basisValueError(line) {
 }
 
 /**
- * Two lines drawing from the same injected total would deduct it twice —
- * the fixed-cost total is the WHOLE total on every line that draws it, not a
- * share — and the operator would see a phantom shortfall with no
- * explanation. Structurally wrong data, so it's refused on write rather
- * than surfaced as a warning.
+ * The first problem with a set of lines about to be saved, as an
+ * `invalid_request` message — or a 404 when a destination account has gone.
+ * One check for the three places lines come in (PUT lines, creating a plan
+ * with lines, and import), so they can't drift.
  *
- * @param {{ label: string, basis: AllocationLine["basis"] }[]} lines
+ * @param {import("@budget/schema").Db | import("@budget/schema").Tx} db
+ * @param {{ label: string, basis: AllocationLine["basis"], value: number | null, accountId: string }[]} lines
+ * @returns {Promise<{ status: 400 | 404, code: "invalid_request" | "not_found", message: string } | null>}
  */
-export function duplicateInjectedBasisError(lines) {
-  for (const basis of INJECTED_BASES) {
-    const matching = lines.filter((l) => l.basis === basis);
-    if (matching.length > 1) {
-      const what = basis === "from_fixed_costs" ? "fixed costs" : "variable essentials";
-      return `Only one line can draw from ${what} — it's the whole total, not a share. Remove one of ${matching.map((l) => `"${l.label}"`).join(", ")}.`;
+export async function checkLines(db, lines) {
+  for (const line of lines) {
+    const valueError = basisValueError(line);
+    if (valueError) return { status: 400, code: "invalid_request", message: valueError };
+  }
+  const accountIds = Array.from(new Set(lines.map((l) => l.accountId)));
+  if (accountIds.length > 0) {
+    const accounts = await db.query.accounts.findMany({ where: (a, { inArray: inArrayCol }) => inArrayCol(a.id, accountIds) });
+    if (accounts.length !== accountIds.length) {
+      return { status: 404, code: "not_found", message: "A destination account no longer exists." };
     }
   }
   return null;
 }
+
+// ---------------------------------------------------------------------------
+// Schedule and the plan in use
+// ---------------------------------------------------------------------------
+
 /**
- * The household's ACTIVE allocation for `on` — the active version of the plan
- * whose income variant the schedule resolves for that date. Phase 09's goal
+ * @param {DbOrTx} db
+ */
+export async function loadScheduleEntries(db) {
+  const rows = await db.query.variantSchedule.findMany({});
+  return rows.map((row) => ({ variantId: row.variantId, startsOn: row.startsOn, endsOn: row.endsOn }));
+}
+
+/**
+ * Whether a variant is running on `on`, and if not, when it next starts.
+ *
+ * When the schedule names no variant (nothing scheduled, a gap or an overlap),
+ * `resolveActiveAllocation` uses the plan in use if there is only one. So the
+ * variant counts as running here too, unless another has a plan in use: saying
+ * "nothing changes until it's scheduled" of a plan that decides today's
+ * transfers would be false.
+ *
+ * @param {{ variantId: string, startsOn: IsoDate, endsOn: IsoDate | null }[]} entries
+ * @param {string} variantId
+ * @param {IsoDate} on
+ * @param {string[]} inUseVariantIds the variants with a plan in use
+ * @returns {{ running: boolean, startsOn: IsoDate | null }}
+ */
+export function variantEffect(entries, variantId, on, inUseVariantIds) {
+  const resolved = resolveVariant(entries, on).variantId;
+  const running = resolved === null ? inUseVariantIds.every((id) => id === variantId) : resolved === variantId;
+  if (running) return { running: true, startsOn: null };
+  const later = entries
+    .filter((e) => e.variantId === variantId && e.startsOn > on)
+    .map((e) => e.startsOn)
+    .sort();
+  return { running: false, startsOn: later[0] ?? null };
+}
+
+/**
+ * Old stage 1 and 3 rows that a plan still holds and that moved money
+ * differently from today's model. Two ways they can:
+ *
+ * - a line sent money somewhere else: a stage 1 line that isn't an injected
+ *   total, or a stage 1 or 3 line to another account than the one costs and
+ *   leftover now go to;
+ * - money that stayed where the pay lands now moves: the plan had no essentials
+ *   line, or its leftover lines didn't take everything that was left. Only when
+ *   the spending account isn't the landing one, or it still goes nowhere.
+ *
+ * The rows are ignored either way, and the household should know its transfers
+ * changed because of it. A plan with no old rows was made in today's model and
+ * has nothing to say.
+ *
+ * @param {import("@budget/schema").Db} db
+ * @param {AllocationContext} context
+ * @param {StoredAllocationLine[]} lineRows
+ * @returns {Promise<{ code: string, message: string } | null>}
+ */
+export async function ignoredLinesWarning(db, context, lineRows) {
+  const landing = context.incomeLandingAccountId;
+  const spendingOrLanding = context.spendingAccountId ?? landing;
+
+  const ignored = lineRows.filter((row) => {
+    if (row.stage === 2) return false;
+    if (row.stage === 1) {
+      if (!isInjectedBasis(row.basis)) return true;
+      const expected = row.basis === "from_fixed_costs" ? landing : spendingOrLanding;
+      return row.accountId !== expected;
+    }
+    return row.accountId !== spendingOrLanding;
+  });
+
+  const hasOldRows = lineRows.some((row) => row.stage !== 2);
+  const spendingIsElsewhere = spendingOrLanding !== landing;
+  const leftoverRows = lineRows.filter((row) => row.stage === 3);
+  // A percentage in the last section is of what that section starts with, so
+  // lines adding to 100 take everything, as a sweep does.
+  const tookAllLeftover =
+    leftoverRows.some((row) => row.basis === "sweep") ||
+    (leftoverRows.length > 0 &&
+      leftoverRows.every((row) => row.basis === "pct_of_remaining") &&
+      leftoverRows.reduce((sum, row) => sum + Number(row.value ?? 0), 0) >= 100);
+  const stayed = [];
+  if (hasOldRows && spendingIsElsewhere) {
+    if (!lineRows.some((row) => row.stage === 1 && row.basis === "from_variable_essentials")) stayed.push("the essentials");
+    if (!tookAllLeftover) stayed.push("some of the leftover");
+  }
+  if (ignored.length === 0 && stayed.length === 0) return null;
+
+  const sentences = [];
+  if (ignored.length > 0) {
+    const accounts = await db.query.accounts.findMany({
+      where: (a, { inArray: inArrayCol }) => inArrayCol(a.id, ignored.map((r) => r.accountId)),
+    });
+    const nameById = new Map(accounts.map((a) => [a.id, a.name]));
+    const list = ignored.map((r) => `"${r.label}" (to ${nameById.get(r.accountId) ?? "another account"})`).join(", ");
+    sentences.push(
+      `This plan still holds old cost or leftover lines that are no longer used: ${list}. Costs and leftover are now worked out for you and go to the spending account, so that money no longer goes where those lines said.`,
+    );
+  }
+  if (stayed.length > 0) {
+    sentences.push(
+      `This plan used to leave ${stayed.join(" and ")} in the account your pay lands in. All of it now goes to the spending account, so check that transfer.`,
+    );
+  }
+  return { code: "ignored_lines", message: sentences.join(" ") };
+}
+
+/**
+ * Whether a plan being moved to another income stays in use: only if it was,
+ * and that income has no plan in use already. Locks the income first, so this
+ * and `applyPlan` queue rather than both see it free. Call inside a
+ * transaction that already holds the plan's row.
+ *
+ * @param {import("@budget/schema").Tx} tx
+ * @param {{ id: string, isInUse: boolean }} plan
+ * @param {string} incomeVariantId
+ */
+export async function staysInUseOn(tx, plan, incomeVariantId) {
+  await tx.select({ id: incomeVariants.id }).from(incomeVariants).where(eq(incomeVariants.id, incomeVariantId)).for("update");
+  if (!plan.isInUse) return false;
+  const taken = await tx
+    .select({ id: allocationPlans.id })
+    .from(allocationPlans)
+    .where(
+      and(
+        eq(allocationPlans.incomeVariantId, incomeVariantId),
+        eq(allocationPlans.isInUse, true),
+        isNull(allocationPlans.archivedAt),
+        ne(allocationPlans.id, plan.id),
+      ),
+    );
+  return taken.length === 0;
+}
+
+/**
+ * The household's allocation in force on `context.on`: the plan in use for the
+ * variant the schedule resolves, if it has an active version. Phase 09's goal
  * contributions and projections both hang off it: an account's contribution is
  * that allocation's transfer to it, and nothing else.
  *
- * Never guesses which plan applies. If the schedule resolves to a variant no
- * active plan divides, or resolves to nothing at all while several plans are
- * active, this returns no allocation and a warning saying so — contributions
- * then read as zero, which is honest, where picking a plan by name order would
- * quietly attribute money to the wrong destinations (phases/README.md "The one
- * rule": conflicts are surfaced, not resolved). One active plan and no
- * resolution is not a conflict — there is only one answer, so it is used.
+ * Never guesses which plan applies. If the resolved variant has no plan in use,
+ * or nothing is scheduled while several plans are in use, this returns no
+ * allocation and a warning saying so — contributions then read as zero, which
+ * is honest, where picking a plan by name order would quietly attribute money
+ * to the wrong destinations (phases/README.md "The one rule": conflicts are
+ * surfaced, not resolved). Nothing scheduled and exactly one plan in use is
+ * not a conflict — there is only one answer, so it is used, on its own
+ * variant's income.
+ *
+ * `lines` are the composed lines the result was computed from.
  *
  * @param {import("@budget/schema").Db} db
  * @param {AllocationContext} context
  */
 export async function resolveActiveAllocation(db, context) {
   const [plans, activeVersions] = await Promise.all([
-    db.query.allocationPlans.findMany({ where: (p, { isNull: isNullCol }) => isNullCol(p.archivedAt) }),
+    db.query.allocationPlans.findMany({
+      where: (p, { and: andCol, eq: eqCol, isNull: isNullCol }) => andCol(eqCol(p.isInUse, true), isNullCol(p.archivedAt)),
+    }),
     db.query.allocationVersions.findMany({ where: (v, { eq: eqCol }) => eqCol(v.status, "active") }),
   ]);
-
   const activeByPlan = new Map(activeVersions.map((v) => [v.planId, v]));
-  const candidates = plans.filter((p) => activeByPlan.has(p.id));
 
-  /** @type {{ plan: null, version: null, result: null, grossPerMonthCents: Cents, warning: { code: string, message: string } }} */
-  const none = {
-    plan: null,
-    version: null,
-    result: null,
-    grossPerMonthCents: 0,
-    warning: {
-      code: "no_active_allocation",
-      message: "No allocation plan has an active version yet — contributions to goals show as zero until one is applied.",
-    },
-  };
+  /**
+   * @param {string} code
+   * @param {string} message
+   */
+  const none = (code, message) => ({
+    plan: /** @type {null} */ (null),
+    version: /** @type {null} */ (null),
+    result: /** @type {null} */ (null),
+    lines: /** @type {null} */ (null),
+    grossPerMonthCents: /** @type {Cents} */ (0),
+    warning: /** @type {{ code: string, message: string } | null} */ ({ code, message }),
+  });
+  const noActive = () =>
+    none("no_active_allocation", "No plan is in use yet, so contributions to goals show as zero. Use one on Allocation.");
 
-  if (candidates.length === 0) return none;
-
-  let plan = context.resolvedVariantId
-    ? candidates.find((p) => p.incomeVariantId === context.resolvedVariantId) ?? null
-    : null;
-
-  if (!plan) {
-    if (candidates.length === 1) {
-      plan = mustAt(candidates, 0, "active allocation plan");
-    } else {
-      return {
-        ...none,
-        warning: {
-          code: "ambiguous_active_allocation",
-          message: context.resolvedVariantId
-            ? `On ${context.on} the income schedule resolves to a variant no active allocation plan divides. Contributions show as zero rather than being attributed to a plan that may not apply — apply a plan for that variant on Allocation.`
-            : `${candidates.length} allocation plans are active and the income schedule doesn't say which applies on ${context.on}. Contributions show as zero rather than being guessed — add a schedule entry on Income to say which variant is running.`,
-        },
-      };
+  let plan = null;
+  if (context.resolvedVariantId) {
+    plan = plans.find((p) => p.incomeVariantId === context.resolvedVariantId) ?? null;
+    if (!plan) {
+      const variant = await db.query.incomeVariants.findFirst({
+        where: (v, { eq: eqCol }) => eqCol(v.id, context.resolvedVariantId ?? ""),
+      });
+      return none(
+        "no_plan_for_variant",
+        `On ${context.on} the income schedule runs ${variant?.name ?? "a variant"}, which has no plan in use. Contributions show as zero rather than using another variant's plan — use a plan for it on Allocation.`,
+      );
     }
+  } else if (plans.length === 1) {
+    plan = mustAt(plans, 0, "plan in use");
+  } else if (plans.length === 0) {
+    return noActive();
+  } else {
+    return none(
+      "ambiguous_active_allocation",
+      `${plans.length} variants have a plan in use and the income schedule doesn't say which runs on ${context.on}. Contributions show as zero rather than being guessed — add a schedule entry on Income to say which variant is running.`,
+    );
   }
 
-  const version = mustGet(activeByPlan, plan.id, "active allocation version");
-  const [lineRows, stageGoalRows, grossPerMonthCents] = await Promise.all([
+  const version = activeByPlan.get(plan.id) ?? null;
+  if (!version) return noActive();
+
+  const [lineRows, grossPerMonthCents] = await Promise.all([
     linesForVersion(db, version.id),
-    stageGoalsForVersion(db, version.id),
     variantGrossPerMonthCents(db, plan.incomeVariantId),
   ]);
 
+  const ignored = await ignoredLinesWarning(db, context, lineRows);
   return {
     plan,
     version,
@@ -451,12 +702,13 @@ export async function resolveActiveAllocation(db, context) {
     // money nobody allocated, so there is nothing to compute — the same guard
     // /allocation/compute makes, minus the 400: goals are still readable.
     result: context.incomeLandingAccountId
-      ? computeVersionAllocation(context, grossPerMonthCents, lineRows, stageGoalRows)
+      ? computeVersionAllocation(context, grossPerMonthCents, lineRows)
       : null,
+    lines: context.incomeLandingAccountId ? versionLines(context, lineRows) : null,
     grossPerMonthCents,
     /** @type {{ code: string, message: string } | null} */
     warning: context.incomeLandingAccountId
-      ? null
+      ? ignored
       : {
           code: "no_income_landing_account",
           message: "Mark an account as income landing in Accounts to see what each goal is currently funded by.",
@@ -464,16 +716,37 @@ export async function resolveActiveAllocation(db, context) {
   };
 }
 
+/**
+ * What is in force on `on`, with the variant's name: the one call the
+ * dashboard's figures, `/allocation/bank` and the preview's `now` all share.
+ *
+ * @param {import("@budget/schema").Db} db
+ * @param {IsoDate} on
+ */
+export async function loadInForce(db, on) {
+  const context = await loadAllocationContext(db, on);
+  const allocation = await resolveActiveAllocation(db, context);
+  const variant = allocation.plan
+    ? ((await db.query.incomeVariants.findFirst({
+        where: (v, { eq: eqCol }) => eqCol(v.id, allocation.plan?.incomeVariantId ?? ""),
+      })) ?? null)
+    : null;
+  return { context, allocation, variant };
+}
+
 // ---------------------------------------------------------------------------
 // Version lifecycle. Draft creation lives here rather than in a route file
-// because three endpoints need exactly the same copy-on-write —
+// because several endpoints need exactly the same copy-on-write —
 // POST /allocation-plans/:id/draft, POST /allocation-versions/:id/revert, and
 // creating a plan — and a second, subtly different copy of it is how a
 // "reverted" draft quietly loses a line's goal.
 // ---------------------------------------------------------------------------
 
 /**
- * @param {import("@budget/schema").Db | import("@budget/schema").Tx} db
+ * Every row of a version, old stage 1 and 3 rows included — callers that mean
+ * "the plan's lines" go through `middleLineRows`.
+ *
+ * @param {DbOrTx} db
  * @param {string} versionId
  */
 export async function linesForVersion(db, versionId) {
@@ -484,40 +757,19 @@ export async function linesForVersion(db, versionId) {
 }
 
 /**
- * A version's section goals. Loaded everywhere the lines are — the two are one
- * plan, and a compute that had the lines but not the goals would report a
- * section as having no target the operator can plainly see they set.
+ * `serializeVersion` with its lines fetched for you. Every route that returns
+ * a version goes through this rather than fetching the lines alone.
  *
- * @param {import("@budget/schema").Db | import("@budget/schema").Tx} db
- * @param {string} versionId
- */
-export async function stageGoalsForVersion(db, versionId) {
-  return db.query.allocationStageGoals.findMany({
-    where: (g, { eq: eqCol }) => eqCol(g.versionId, versionId),
-    orderBy: (g, { asc }) => [asc(g.stage)],
-  });
-}
-
-/**
- * `serializeVersion` with both halves of a version fetched for you. Every
- * route that returns a version goes through this rather than fetching the
- * lines alone — one place to forget the section goals is one place too many,
- * and a response missing them silently empties the editor's goal fields.
- *
- * @param {import("@budget/schema").Db | import("@budget/schema").Tx} db
+ * @param {DbOrTx} db
  * @param {StoredAllocationVersion} version
  * @param {{ createdByName?: string | null }} [extra]
  */
 export async function serializeVersionById(db, version, extra = {}) {
-  const [lineRows, stageGoalRows] = await Promise.all([
-    linesForVersion(db, version.id),
-    stageGoalsForVersion(db, version.id),
-  ]);
-  return serializeVersion(version, lineRows, { ...extra, stageGoalRows });
+  return serializeVersion(version, await linesForVersion(db, version.id), extra);
 }
 
 /**
- * @param {import("@budget/schema").Db | import("@budget/schema").Tx} db
+ * @param {DbOrTx} db
  * @param {string} planId
  * @param {"draft" | "active"} status
  */
@@ -530,20 +782,96 @@ export async function findVersionByStatus(db, planId, status) {
 }
 
 /**
- * The newest version by number, whatever its status — what a plan whose
- * active version has been archived out from under it should seed its next
- * draft from.
+ * The newest version a new draft may be seeded from: by number, whatever its
+ * status, but never one that was thrown away. What a plan whose active
+ * version has been archived out from under it should seed its next draft from.
  *
- * @param {import("@budget/schema").Db | import("@budget/schema").Tx} db
+ * @param {DbOrTx} db
  * @param {string} planId
  */
 export async function findNewestVersion(db, planId) {
   return (
     (await db.query.allocationVersions.findFirst({
-      where: (v, { eq: eqCol }) => eqCol(v.planId, planId),
+      where: (v, { and: andCol, eq: eqCol, isNull: isNullCol }) => andCol(eqCol(v.planId, planId), isNullCol(v.discardedAt)),
       orderBy: (v, { desc: descCol }) => [descCol(v.version)],
     })) ?? null
   );
+}
+
+/**
+ * Where a new draft of `planId` starts when nothing else says: the applied
+ * version, else the newest one that wasn't thrown away, else nothing.
+ *
+ * @param {DbOrTx} db
+ * @param {string} planId
+ */
+export async function findDraftSeed(db, planId) {
+  return (await findVersionByStatus(db, planId, "active")) ?? (await findNewestVersion(db, planId));
+}
+
+/**
+ * @param {string} versionId
+ * @param {{ label: string, basis: AllocationLine["basis"], value: number | null, goalPct?: number | null, accountId: string, sortOrder: number }} line
+ */
+function lineValues(versionId, line) {
+  return {
+    versionId,
+    stage: 2,
+    label: line.label,
+    basis: line.basis,
+    value: isInjectedBasis(line.basis) ? null : line.value,
+    goalPct: line.goalPct ?? null,
+    accountId: line.accountId,
+    sortOrder: line.sortOrder,
+  };
+}
+
+/**
+ * Inserts a draft in the caller's transaction. Lines come from `lines`, else
+ * the middle lines of `source`, else it starts empty. Version numbers count
+ * every version, thrown-away ones included, so a number is never reused.
+ *
+ * `basedOnVersionId` is only set when `source` is a version of this same plan:
+ * a copy of another plan's lines has no base to be "unchanged" from.
+ *
+ * @param {import("@budget/schema").Tx} tx
+ * @param {{
+ *   planId: string,
+ *   source?: StoredAllocationVersion | null,
+ *   lines?: { label: string, basis: AllocationLine["basis"], value: number | null, goalPct?: number | null, accountId: string, sortOrder: number }[],
+ *   createdBy: string | null,
+ *   note?: string | null,
+ *   setAside?: boolean,
+ * }} args `setAside` puts it straight into the history as thrown-away lines,
+ *   leaving the plan's open draft alone.
+ */
+export async function insertDraftVersion(tx, { planId, source = null, lines, createdBy, note = null, setAside = false }) {
+  const sourceRows = !lines && source ? middleLineRows(await linesForVersion(tx, source.id)) : [];
+  const [latest] = await tx
+    .select({ version: allocationVersions.version })
+    .from(allocationVersions)
+    .where(eq(allocationVersions.planId, planId))
+    .orderBy(desc(allocationVersions.version))
+    .limit(1);
+
+  const created = await tx
+    .insert(allocationVersions)
+    .values({
+      planId,
+      version: (latest?.version ?? 0) + 1,
+      ...(setAside ? { status: /** @type {const} */ ("archived"), discardedAt: new Date() } : { status: /** @type {const} */ ("draft") }),
+      basedOnVersionId: source && source.planId === planId ? source.id : null,
+      note,
+      createdBy,
+    })
+    .returning();
+  const draft = mustAt(created, 0, "created draft version");
+
+  const values = lines ?? sourceRows;
+  if (values.length > 0) {
+    await tx.insert(allocationLines).values(values.map((line) => lineValues(draft.id, line)));
+  }
+  return draft;
 }
 
 /**
@@ -552,115 +880,83 @@ export async function findNewestVersion(db, planId) {
  * transaction so a failure part-way never leaves a draft holding half a plan.
  *
  * @param {import("@budget/schema").Db} db
- * @param {{ planId: string, source: StoredAllocationVersion | null, createdBy: string | null, note?: string | null }} args
+ * @param {Parameters<typeof insertDraftVersion>[1]} args
  */
-export async function createDraftVersion(db, { planId, source, createdBy, note = null }) {
-  const sourceLines = source ? await linesForVersion(db, source.id) : [];
-  const sourceStageGoals = source ? await stageGoalsForVersion(db, source.id) : [];
-
-  return db.transaction(async (tx) => {
-    const newest = await findNewestVersion(tx, planId);
-    const created = await tx
-      .insert(allocationVersions)
-      .values({
-        planId,
-        version: (newest?.version ?? 0) + 1,
-        status: "draft",
-        basedOnVersionId: source?.id ?? null,
-        note,
-        createdBy,
-      })
-      .returning();
-    const draft = mustAt(created, 0, "created draft version");
-
-    if (sourceLines.length > 0) {
-      await tx.insert(allocationLines).values(
-        sourceLines.map((line) => ({
-          versionId: draft.id,
-          stage: line.stage,
-          label: line.label,
-          basis: line.basis,
-          value: line.value,
-          goalPct: line.goalPct,
-          accountId: line.accountId,
-          sortOrder: line.sortOrder,
-        })),
-      );
-    }
-
-    // Copied with the lines and in the same transaction, for the reason at the
-    // top of this section: a draft that silently lost its section goals is the
-    // same class of bug as one that lost a line's goal.
-    if (sourceStageGoals.length > 0) {
-      await tx.insert(allocationStageGoals).values(
-        sourceStageGoals.map((goal) => ({
-          versionId: draft.id,
-          stage: goal.stage,
-          goalPct: goal.goalPct,
-        })),
-      );
-    }
-
-    return draft;
-  });
+export async function createDraftVersion(db, args) {
+  return db.transaction((tx) => insertDraftVersion(tx, args));
 }
 
 /**
- * Draft -> active, previous active -> archived, in one transaction. The
- * archive has to land before the promotion or the partial unique index on
- * `status = 'active'` rejects the second statement — which is the index
- * doing its job.
+ * Whether two sets of rows hold the same middle section: label, basis, value,
+ * goal, account and position, ignoring ids and the numbers sort order happens
+ * to carry.
  *
- * `appliedSnapshot` is written in the same statement as the promotion, so a
- * version can never be active with the amounts of some other moment — or
- * have amounts recorded and fail to become active. Null when nothing could
- * be resolved (see `resolveAppliedSnapshot`); the version is still applied,
- * since applying is the operator's decision, not the engine's.
- *
- * @param {import("@budget/schema").Db} db
- * @param {{ draft: StoredAllocationVersion, active: StoredAllocationVersion | null, note?: string | null, appliedSnapshot?: AppliedSnapshot | null }} args
+ * @param {StoredAllocationLine[]} a
+ * @param {StoredAllocationLine[]} b
  */
-export async function applyDraftVersion(db, { draft, active, note, appliedSnapshot = null }) {
-  return db.transaction(async (tx) => {
-    if (active) {
-      await tx
-        .update(allocationVersions)
-        .set({ status: "archived" })
-        .where(and(eq(allocationVersions.id, active.id), eq(allocationVersions.status, "active")));
-    }
-    const updated = await tx
-      .update(allocationVersions)
-      .set({
-        status: "active",
-        activatedAt: new Date(),
-        // An empty note in the confirmation dialog leaves whatever the draft
-        // already carried (e.g. "Reverted from v3") rather than blanking it.
-        note: note === undefined || note === null ? draft.note : note,
-        appliedSnapshot,
-      })
-      .where(eq(allocationVersions.id, draft.id))
-      .returning();
-    return mustAt(updated, 0, "applied version");
-  });
+function sameMiddleLines(a, b) {
+  /** @param {StoredAllocationLine[]} rows */
+  const ordered = (rows) =>
+    middleLineRows(rows).sort((x, y) => x.sortOrder - y.sortOrder || x.label.localeCompare(y.label));
+  const left = ordered(a);
+  const right = ordered(b);
+  return (
+    left.length === right.length &&
+    left.every((row, i) => {
+      const other = mustAt(right, i, "line");
+      return (
+        row.label === other.label &&
+        row.basis === other.basis &&
+        row.value === other.value &&
+        row.goalPct === other.goalPct &&
+        row.accountId === other.accountId
+      );
+    })
+  );
+}
+
+/**
+ * Throws away an open draft without losing work. A draft that never differed
+ * from the version it started on is deleted outright — it is not history, it is
+ * a copy. One with edits is kept as an archived version marked `discardedAt`,
+ * so the history can restore it.
+ *
+ * Returns the stashed version, or null when the row was deleted.
+ *
+ * @param {import("@budget/schema").Tx} tx
+ * @param {StoredAllocationVersion} draft
+ * @returns {Promise<StoredAllocationVersion | null>}
+ */
+export async function discardDraft(tx, draft) {
+  const draftRows = await linesForVersion(tx, draft.id);
+  const baseRows = draft.basedOnVersionId ? await linesForVersion(tx, draft.basedOnVersionId) : [];
+
+  if (sameMiddleLines(draftRows, baseRows)) {
+    await tx.delete(allocationVersions).where(eq(allocationVersions.id, draft.id));
+    return null;
+  }
+  const updated = await tx
+    .update(allocationVersions)
+    .set({ status: "archived", discardedAt: new Date() })
+    .where(eq(allocationVersions.id, draft.id))
+    .returning();
+  return mustAt(updated, 0, "discarded version");
 }
 
 // ---------------------------------------------------------------------------
 // Applied amounts. A version stores rules (basis + value), and every figure
 // they resolve to moves when a bill, a budget or an income line does. The
 // bank does not: a standing order says what it said on the day it was typed
-// in. So the amounts are recorded at apply, and everything that reports "what
-// the bank is doing" reads them back rather than recomputing.
-//
-// Nothing here ever writes a new figure into a recorded one. Drift is shown,
-// and re-applying the plan is the only way to record new amounts — there is
-// no "mark the bank as updated", because the app is not a todo list
-// (phases/08-allocation.md "What transfers are, and are not").
+// in. So the amounts are recorded when a plan takes effect, and everything that
+// reports "what the bank is doing" reads the bank record back rather than
+// recomputing.
 // ---------------------------------------------------------------------------
 
 /**
- * The amounts stored on a version at apply, or null when there are none: a
- * draft, a version applied before amounts were recorded, or a row whose jsonb
- * does not parse. All three read the same way — "not recorded".
+ * The amounts stored on a version when it was applied, or null when there are
+ * none: a draft, a version applied while its variant wasn't running, a version
+ * applied before amounts were recorded, or a row whose jsonb does not parse.
+ * All read the same way — "not recorded".
  *
  * @param {{ appliedSnapshot?: unknown }} version
  * @returns {AppliedSnapshot | null}
@@ -672,33 +968,32 @@ export function readAppliedSnapshot(version) {
 }
 
 /**
- * What to record when `version` is applied: its transfers resolved exactly
- * the way the preview the operator just read resolved them — same context,
- * same gross, same engine call — for the date that preview was computed for.
+ * What to record when `version` takes effect: its transfers resolved exactly
+ * the way the preview the operator just read resolved them — same gross, same
+ * engine call, on the plan's own variant's payday — for the date that preview
+ * was computed for.
  *
  * Null without an income-landing account. The engine has no destination for
- * unallocated money without one, so there is nothing true to record; the
- * version still applies, and reads as "not recorded" until it is re-applied.
+ * unallocated money without one, so there is nothing true to record.
  *
  * @param {import("@budget/schema").Db} db
  * @param {{ plan: { incomeVariantId: string }, version: StoredAllocationVersion, on: IsoDate }} args
  * @returns {Promise<AppliedSnapshot | null>}
  */
 export async function resolveAppliedSnapshot(db, { plan, version, on }) {
-  const context = await loadAllocationContext(db, on);
+  const context = await loadAllocationContext(db, on, { variantId: plan.incomeVariantId });
   if (!context.incomeLandingAccountId) return null;
 
-  const [lineRows, stageGoalRows, grossPerMonthCents] = await Promise.all([
+  const [lineRows, grossPerMonthCents] = await Promise.all([
     linesForVersion(db, version.id),
-    stageGoalsForVersion(db, version.id),
     variantGrossPerMonthCents(db, plan.incomeVariantId),
   ]);
-  const result = computeVersionAllocation(context, grossPerMonthCents, lineRows, stageGoalRows);
+  const result = computeVersionAllocation(context, grossPerMonthCents, lineRows);
 
   const accountIds = result.transfers.map((t) => t.accountId);
   const accounts =
     accountIds.length > 0
-      ? await db.query.accounts.findMany({ where: (a, { inArray }) => inArray(a.id, accountIds) })
+      ? await db.query.accounts.findMany({ where: (a, { inArray: inArrayCol }) => inArrayCol(a.id, accountIds) })
       : [];
   // Lines reference accounts by foreign key and accounts are only ever
   // archived, so every destination resolves to a row.
@@ -722,59 +1017,6 @@ export async function resolveAppliedSnapshot(db, { plan, version, on }) {
 }
 
 /**
- * The recorded transfers in the engine's own `AllocationResult` shape, so the
- * comparison below is `diffAllocations` — the engine's function — rather than
- * a subtraction written here. `diffAllocations` reads `transfers` and nothing
- * else, so the rest of `live` rides along untouched, and `lineIds` is empty
- * because the record never needed to say which lines fed each transfer.
- *
- * @param {AppliedSnapshot} snapshot
- * @param {AllocationResult} live
- * @returns {AllocationResult}
- */
-function appliedAsResult(snapshot, live) {
-  /** @type {Transfer[]} */
-  const transfers = snapshot.transfers.map((t) => ({
-    accountId: t.accountId,
-    perMonthCents: t.perMonthCents,
-    perPayCents: t.perPayCents,
-    lineIds: [],
-    isNoOp: t.isNoOp,
-  }));
-  return { ...live, transfers };
-}
-
-/**
- * @typedef {{
- *   status: "recorded" | "not_recorded" | "cadence_changed",
- *   snapshot: AppliedSnapshot | null,
- *   drift: import("@budget/engine").TransferDelta[] | null,
- * }} AppliedComparison
- *
- * - `drift` — per destination, `toPerPayCents` is live and `fromPerPayCents`
- *   is applied, so `deltaPerPayCents` is live − applied. Null unless
- *   `status` is "recorded".
- * - `"cadence_changed"` — the primary pay schedule's cadence is not the one
- *   the amounts were recorded in. Deliberately not converted: what the bank
- *   holds is a fortnightly order, and a monthly figure derived from it is a
- *   number nobody typed anywhere. The plan needs re-applying.
- */
-
-/**
- * The live result beside the amounts recorded at apply.
- *
- * @param {AppliedSnapshot | null} snapshot
- * @param {AllocationResult} live
- * @param {Cadence} payCadence the cadence `live` was computed in
- * @returns {AppliedComparison}
- */
-export function compareWithApplied(snapshot, live, payCadence) {
-  if (!snapshot) return { status: "not_recorded", snapshot: null, drift: null };
-  if (snapshot.payCadence !== payCadence) return { status: "cadence_changed", snapshot, drift: null };
-  return { status: "recorded", snapshot, drift: diffAllocations(appliedAsResult(snapshot, live), live) };
-}
-
-/**
  * @typedef {{
  *   accountId: string,
  *   accountName: string | null,
@@ -783,8 +1025,8 @@ export function compareWithApplied(snapshot, live, payCadence) {
  *   isNoOp: boolean,
  * }} CurrentTransfer
  *
- * `accountName` is the name recorded at apply, or null for a recomputed row
- * (the screen already holds the live names).
+ * `accountName` is the name recorded at the bank record, or null for a
+ * recomputed row (the screen already holds the live names).
  */
 
 /**
@@ -796,57 +1038,81 @@ export function compareWithApplied(snapshot, live, payCadence) {
  *   drift: import("@budget/engine").TransferDelta[] | null,
  * }} CurrentTransfers
  *
- * - `reason` — why `source` is "recomputed": the version was applied before
- *   amounts were recorded, or the pay cadence has changed since. Null when
- *   `source` is "applied".
- * - `drift` — live − applied for the active version itself, so the screen can
+ * - `reason` — why `source` is "recomputed": nothing has been recorded, or the
+ *   record is in another pay cadence. Null when `source` is "applied".
+ * - `drift` — live − recorded for the plan's applied version, so the screen can
  *   say a standing order has gone stale without anyone opening a draft. Null
  *   unless `source` is "applied".
  */
 
 /**
- * What the preview's "Current" column is: the amounts recorded when the
- * active version was applied — what is actually at the bank — whenever they
- * exist and are in today's cadence; otherwise today's recomputation of the
- * active version, with `reason` saying why. Diffing a draft against the
- * recorded amounts is what makes "apply an unchanged draft after a bill
- * moved" show exactly which standing orders to edit, which is the flow phase
- * 08 sanctions for it.
+ * What the preview's "Current" column is: the bank record when there is one in
+ * the previewed income's cadence (source "applied", what is actually at the
+ * bank); a record in another cadence is kept but not compared
+ * (`cadence_changed`); with none, whatever is in force today, recomputed.
+ * Neither: null.
  *
  * `baseline` is the same choice in `AllocationResult` shape, for
- * `diffAllocations`.
+ * `diffAllocations`, and null when there is nothing in the right cadence to
+ * compare against.
  *
- * @param {StoredAllocationVersion} activeVersion
- * @param {AllocationResult} recomputed
- * @param {Cadence} payCadence
- * @returns {{ current: CurrentTransfers, baseline: AllocationResult }}
+ * @param {{
+ *   record: BankRecord | null,
+ *   payCadence: Cadence,
+ *   inForce: { result: AllocationResult, payCadence: Cadence } | null,
+ *   target: AllocationResult | null,
+ *   applied: AllocationResult | null,
+ * }} args `target` is what to compare against (draft, else active); `applied`
+ *   is the plan's own applied result, for the drift.
+ * @returns {{ current: CurrentTransfers, baseline: AllocationResult | null } | null}
  */
-export function resolveCurrentTransfers(activeVersion, recomputed, payCadence) {
-  const comparison = compareWithApplied(readAppliedSnapshot(activeVersion), recomputed, payCadence);
+export function resolveCurrentForPreview({ record, payCadence, inForce, target, applied }) {
+  /** @param {AllocationResult} result */
+  const recomputedTransfers = (result) =>
+    result.transfers.map((t) => ({
+      accountId: t.accountId,
+      accountName: null,
+      perPayCents: t.perPayCents,
+      perMonthCents: t.perMonthCents,
+      isNoOp: t.isNoOp,
+    }));
 
-  if (comparison.status === "recorded" && comparison.snapshot) {
-    const snapshot = comparison.snapshot;
+  if (record) {
+    const snapshot = record.snapshot;
+    if (snapshot.payCadence === payCadence) {
+      return {
+        current: {
+          source: "applied",
+          reason: null,
+          applied: snapshot,
+          transfers: snapshot.transfers,
+          drift: applied ? diffAllocations(snapshotAsResult(snapshot, applied), applied) : null,
+        },
+        baseline: target ? snapshotAsResult(snapshot, target) : null,
+      };
+    }
     return {
-      current: { source: "applied", reason: null, applied: snapshot, transfers: snapshot.transfers, drift: comparison.drift },
-      baseline: appliedAsResult(snapshot, recomputed),
+      current: {
+        source: "recomputed",
+        reason: "cadence_changed",
+        applied: snapshot,
+        transfers: inForce ? recomputedTransfers(inForce.result) : [],
+        drift: null,
+      },
+      baseline: null,
     };
   }
 
+  if (!inForce) return null;
   return {
     current: {
       source: "recomputed",
-      reason: comparison.status === "cadence_changed" ? "cadence_changed" : "not_recorded",
-      applied: comparison.snapshot,
-      transfers: recomputed.transfers.map((t) => ({
-        accountId: t.accountId,
-        accountName: null,
-        perPayCents: t.perPayCents,
-        perMonthCents: t.perMonthCents,
-        isNoOp: t.isNoOp,
-      })),
+      reason: "not_recorded",
+      applied: null,
+      transfers: recomputedTransfers(inForce.result),
       drift: null,
     },
-    baseline: recomputed,
+    baseline: inForce.payCadence === payCadence ? inForce.result : null,
   };
 }
 
@@ -862,4 +1128,175 @@ export async function versionsForPlan(db, planId) {
     .from(allocationVersions)
     .where(eq(allocationVersions.planId, planId))
     .orderBy(desc(allocationVersions.version));
+}
+
+// ---------------------------------------------------------------------------
+// Using a plan. Everything that changes which plan a variant runs, or applies a
+// draft, goes through `applyPlan` so the pieces — promote the draft, clear the
+// variant's other plan, record the bank — land together or not at all.
+// ---------------------------------------------------------------------------
+
+/**
+ * Applies the plan's draft if it has one, puts it in use when asked (clearing
+ * the variant's other plan), and — only when the variant is running on `on`
+ * and the plan is in use afterwards — records the amounts on the version and in
+ * the bank record. Otherwise `applied_snapshot` stays null and the bank record
+ * is untouched: nothing at the bank changes until the variant runs.
+ *
+ * `makeInUse` is true (use it, whatever else is in use), false, or `"if_free"`
+ * (only when the variant has no other plan in use). Returns null when the plan
+ * has neither a draft nor an active version.
+ *
+ * Race-safe: the plan and then its variant's row are locked for the length of
+ * the transaction, so two uses of different plans of one variant run one after
+ * the other and the partial unique index never sees both set. The old plan is
+ * cleared before the new one is set.
+ *
+ * The snapshot is resolved before the transaction (PGlite and a pooled
+ * connection both dislike a second query path from inside one) from the same
+ * inputs the preview used. A save from another device can land in between, so
+ * the transaction first locks the version it is about to apply and checks it is
+ * still the one the snapshot describes; if it isn't, the whole thing starts
+ * again. The record of what the bank was told must never describe other lines
+ * than the ones applied.
+ *
+ * @param {import("@budget/schema").Db} db
+ * @param {{
+ *   plan: { id: string },
+ *   on: IsoDate,
+ *   note?: string | null,
+ *   makeInUse: boolean | "if_free",
+ * }} args
+ */
+export async function applyPlan(db, args) {
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    const outcome = await tryApplyPlan(db, args);
+    if (outcome !== "changed") return outcome;
+  }
+  throw new Error(`Plan ${args.plan.id} kept changing while it was being applied.`);
+}
+
+/**
+ * One attempt of `applyPlan`: "changed" when the version read for the snapshot
+ * isn't the one there once it is locked.
+ *
+ * @param {import("@budget/schema").Db} db
+ * @param {Parameters<typeof applyPlan>[1]} args
+ */
+async function tryApplyPlan(db, { plan: { id: planId }, on, note, makeInUse }) {
+  const plan = await db.query.allocationPlans.findFirst({ where: (p, { eq: eqCol }) => eqCol(p.id, planId) });
+  if (!plan) return null;
+  const [entries, inUsePlans] = await Promise.all([
+    loadScheduleEntries(db),
+    db.query.allocationPlans.findMany({
+      where: (p, { and: andCol, eq: eqCol, isNull: isNullCol }) => andCol(eqCol(p.isInUse, true), isNullCol(p.archivedAt)),
+    }),
+  ]);
+  const effect = variantEffect(entries, plan.incomeVariantId, on, inUsePlans.map((p) => p.incomeVariantId));
+
+  const source =
+    (await findVersionByStatus(db, plan.id, "draft")) ?? (await findVersionByStatus(db, plan.id, "active"));
+  if (!source) return null;
+  const snapshot = effect.running ? await resolveAppliedSnapshot(db, { plan, version: source, on }) : null;
+
+  return db.transaction(async (tx) => {
+    const [fresh] = await tx.select().from(allocationPlans).where(eq(allocationPlans.id, plan.id)).for("update");
+    if (!fresh || fresh.archivedAt) return null;
+    await tx.select({ id: incomeVariants.id }).from(incomeVariants).where(eq(incomeVariants.id, fresh.incomeVariantId)).for("update");
+
+    const [draft, active] = await Promise.all([
+      findVersionByStatus(tx, plan.id, "draft"),
+      findVersionByStatus(tx, plan.id, "active"),
+    ]);
+    const [locked] = await tx
+      .select({ id: allocationVersions.id, status: allocationVersions.status, revision: allocationVersions.revision })
+      .from(allocationVersions)
+      .where(eq(allocationVersions.id, source.id))
+      .for("update");
+    if (
+      (draft ?? active)?.id !== source.id ||
+      locked?.status !== source.status ||
+      locked.revision !== source.revision ||
+      fresh.incomeVariantId !== plan.incomeVariantId
+    ) {
+      return /** @type {const} */ ("changed");
+    }
+
+    let inUse = fresh.isInUse;
+    let becameInUse = false;
+    if (makeInUse && !fresh.isInUse) {
+      const others = await tx
+        .select({ id: allocationPlans.id })
+        .from(allocationPlans)
+        .where(
+          and(
+            eq(allocationPlans.incomeVariantId, fresh.incomeVariantId),
+            eq(allocationPlans.isInUse, true),
+            isNull(allocationPlans.archivedAt),
+            ne(allocationPlans.id, fresh.id),
+          ),
+        );
+      if (makeInUse === true || others.length === 0) {
+        if (others.length > 0) {
+          await tx
+            .update(allocationPlans)
+            .set({ isInUse: false })
+            .where(inArray(allocationPlans.id, others.map((o) => o.id)));
+        }
+        await tx.update(allocationPlans).set({ isInUse: true }).where(eq(allocationPlans.id, fresh.id));
+        inUse = true;
+        becameInUse = true;
+      }
+    }
+
+    const recorded = inUse && effect.running ? snapshot : null;
+
+    /** @type {StoredAllocationVersion | null} */
+    let version = active;
+    let archivedVersionId = null;
+    if (draft) {
+      if (active) {
+        await tx
+          .update(allocationVersions)
+          .set({ status: "archived" })
+          .where(and(eq(allocationVersions.id, active.id), eq(allocationVersions.status, "active")));
+        archivedVersionId = active.id;
+      }
+      const updated = await tx
+        .update(allocationVersions)
+        .set({
+          status: "active",
+          activatedAt: new Date(),
+          // An empty note in the confirmation dialog leaves whatever the draft
+          // already carried (e.g. "Reverted from v3") rather than blanking it.
+          note: note === undefined || note === null ? draft.note : note,
+          appliedSnapshot: recorded,
+        })
+        .where(eq(allocationVersions.id, draft.id))
+        .returning();
+      version = mustAt(updated, 0, "applied version");
+    } else if (active && recorded) {
+      const updated = await tx
+        .update(allocationVersions)
+        .set({ appliedSnapshot: recorded })
+        .where(eq(allocationVersions.id, active.id))
+        .returning();
+      version = mustAt(updated, 0, "recorded version");
+    }
+    if (!version) return null;
+
+    if (recorded) {
+      await writeBankRecord(tx, { version: 1, from: on, planId: fresh.id, versionId: version.id, snapshot: recorded });
+    }
+
+    return {
+      plan: { ...fresh, isInUse: inUse },
+      version,
+      appliedDraft: draft !== null,
+      archivedVersionId,
+      becameInUse,
+      recorded,
+      effect,
+    };
+  });
 }

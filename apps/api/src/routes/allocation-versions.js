@@ -1,16 +1,14 @@
-import { allocationLines, allocationStageGoals, replaceAllocationLinesSchema } from "@budget/schema";
+import { allocationLines, allocationPlans, allocationVersions, replaceAllocationLinesSchema } from "@budget/schema";
 import { zValidator } from "@hono/zod-validator";
 import { eq } from "drizzle-orm";
 import { Hono } from "hono";
 import {
-  basisValueError,
-  createDraftVersion,
-  duplicateInjectedBasisError,
+  checkLines,
+  discardDraft,
   findVersionByStatus,
-  isInjectedBasis,
+  insertDraftVersion,
   serializeVersion,
   serializeVersionById,
-  stageGoalsForVersion,
 } from "../lib/allocation.js";
 import { getUserId } from "../lib/app-env.js";
 import { writeAuditLog } from "../lib/audit.js";
@@ -38,7 +36,7 @@ export function createAllocationVersionsRoutes({ db }) {
     // makes the history trustworthy (phases/08-allocation.md "Constraints").
     .put("/:id/lines", zValidator("json", replaceAllocationLinesSchema, handleValidation), async (c) => {
       const id = c.req.param("id");
-      const { lines, stageGoals } = c.req.valid("json");
+      const { lines, baseRevision } = c.req.valid("json");
 
       const version = await findVersion(db, id);
       if (!version) {
@@ -56,83 +54,92 @@ export function createAllocationVersionsRoutes({ db }) {
         );
       }
 
-      const duplicateError = duplicateInjectedBasisError(lines);
-      if (duplicateError) {
-        return c.json({ error: { code: "invalid_request", message: duplicateError } }, 400);
-      }
-      for (const line of lines) {
-        const valueError = basisValueError(line);
-        if (valueError) {
-          return c.json({ error: { code: "invalid_request", message: valueError } }, 400);
-        }
-      }
+      const problem = await checkLines(db, lines);
+      if (problem) return c.json({ error: { code: problem.code, message: problem.message } }, problem.status);
 
-      const accountIds = Array.from(new Set(lines.map((l) => l.accountId)));
-      if (accountIds.length > 0) {
-        const accounts = await db.query.accounts.findMany({
-          where: (a, { inArray }) => inArray(a.id, accountIds),
-        });
-        if (accounts.length !== accountIds.length) {
-          return c.json({ error: { code: "not_found", message: "A destination account no longer exists." } }, 404);
-        }
-      }
-
-      // Delete-then-insert in one transaction: the whole draft is the unit
-      // being saved, and a reorder or a stage move has no meaningful
-      // half-applied state (phases/08-allocation.md "PUT .../lines").
-      const saved = await db.transaction(async (tx) => {
-        // Section goals go in the same transaction as the lines for the same
-        // reason the lines go in one statement: the whole draft is the unit
-        // being saved. `undefined` means the caller didn't mention them, so
-        // they are left alone; an empty array is an instruction to clear them.
-        if (stageGoals !== undefined) {
-          await tx.delete(allocationStageGoals).where(eq(allocationStageGoals.versionId, id));
-          if (stageGoals.length > 0) {
-            await tx
-              .insert(allocationStageGoals)
-              .values(stageGoals.map((goal) => ({ versionId: id, stage: goal.stage, goalPct: goal.goalPct })));
-          }
+      // The version row is locked for the whole save, so two devices saving at
+      // once run one after the other and the second sees the first's revision:
+      // the check and the write are one step, not a read then a write. Lines
+      // are always stored at stage 2, and whatever old stage 1 or 3 rows the
+      // draft was copied with are cleared — a plan holds its middle only.
+      const outcome = await db.transaction(async (tx) => {
+        const [locked] = await tx.select().from(allocationVersions).where(eq(allocationVersions.id, id)).for("update");
+        if (!locked) return { kind: /** @type {const} */ ("gone") };
+        if (locked.status !== "draft") return { kind: /** @type {const} */ ("immutable"), version: locked };
+        if (baseRevision !== locked.revision) {
+          return { kind: /** @type {const} */ ("stale"), version: locked };
         }
 
         await tx.delete(allocationLines).where(eq(allocationLines.versionId, id));
-        if (lines.length === 0) return [];
-        return tx
-          .insert(allocationLines)
-          .values(
-            lines.map((line, index) => ({
-              versionId: id,
-              stage: line.stage,
-              label: line.label,
-              basis: line.basis,
-              // The two injected bases take their amount from the fixed-cost
-              // and variable-essentials totals, so any `value` sent with one
-              // is meaningless — normalised away rather than stored as a
-              // number that looks like it does something.
-              value: isInjectedBasis(line.basis) ? null : line.value,
-              goalPct: line.goalPct ?? null,
-              accountId: line.accountId,
-              sortOrder: line.sortOrder,
-            })),
-          )
+        const saved =
+          lines.length === 0
+            ? []
+            : await tx
+                .insert(allocationLines)
+                .values(
+                  lines.map((line) => ({
+                    versionId: id,
+                    stage: 2,
+                    label: line.label,
+                    basis: line.basis,
+                    value: line.value,
+                    goalPct: line.goalPct ?? null,
+                    accountId: line.accountId,
+                    sortOrder: line.sortOrder,
+                  })),
+                )
+                .returning();
+        const [updated] = await tx
+          .update(allocationVersions)
+          .set({ revision: locked.revision + 1 })
+          .where(eq(allocationVersions.id, id))
           .returning();
+        return { kind: /** @type {const} */ ("saved"), version: updated ?? locked, saved };
       });
+
+      if (outcome.kind === "gone") {
+        return c.json({ error: { code: "not_found", message: "Allocation version not found." } }, 404);
+      }
+      if (outcome.kind === "immutable") {
+        return c.json(
+          {
+            error: {
+              code: "immutable_version",
+              message: `Version ${outcome.version.version} is ${outcome.version.status} — open a draft to make changes.`,
+            },
+          },
+          400,
+        );
+      }
+      if (outcome.kind === "stale") {
+        return c.json(
+          {
+            error: {
+              code: "draft_changed",
+              message: "This plan was changed on another device since you opened it.",
+            },
+            version: await serializeVersionById(db, outcome.version),
+          },
+          409,
+        );
+      }
 
       await writeAuditLog(db, {
         actorId: getUserId(c),
         action: "allocation_version.lines_replace",
         entityType: "allocation_version",
         entityId: id,
-        metadata: { planId: version.planId, lineCount: saved.length, stageGoalCount: stageGoals?.length ?? null },
+        metadata: { planId: version.planId, lineCount: outcome.saved.length, revision: outcome.version.revision },
       });
 
-      return c.json({
-        version: serializeVersion(version, saved, { stageGoalRows: await stageGoalsForVersion(db, id) }),
-      });
+      return c.json({ version: serializeVersion(outcome.version, outcome.saved) });
     })
 
-    // Revert seeds a NEW draft from an old version — it never mutates
-    // history, and never silently overwrites a draft somebody else is
-    // already editing (phases/08-allocation.md "Version history").
+    // Revert seeds a NEW draft from an old version — it never mutates history.
+    // Edits that are open on the plan aren't refused or overwritten: they go
+    // into the history first (kept if they differ from where they started,
+    // dropped if not), and `stashedVersion` says which. Works on a discarded
+    // version too, which is how a discarded edit comes back.
     .post("/:id/revert", async (c) => {
       const id = c.req.param("id");
 
@@ -141,34 +148,37 @@ export function createAllocationVersionsRoutes({ db }) {
         return c.json({ error: { code: "not_found", message: "Allocation version not found." } }, 404);
       }
 
-      const existingDraft = await findVersionByStatus(db, source.planId, "draft");
-      if (existingDraft) {
-        return c.json(
-          {
-            error: {
-              code: "draft_exists",
-              message: `This plan already has a draft (v${existingDraft.version}). Apply or discard it first.`,
-            },
-          },
-          400,
-        );
-      }
-
-      const draft = await createDraftVersion(db, {
-        planId: source.planId,
-        source,
-        createdBy: getUserId(c),
-        note: `Reverted from v${source.version}.`,
+      const userId = getUserId(c);
+      const { draft, stashed } = await db.transaction(async (tx) => {
+        // Queues two devices acting on one plan, so the one-draft index is
+        // never what decides between them.
+        await tx.select({ id: allocationPlans.id }).from(allocationPlans).where(eq(allocationPlans.id, source.planId)).for("update");
+        const existing = await findVersionByStatus(tx, source.planId, "draft");
+        // Loading the draft that is already open is nothing to do.
+        if (existing && existing.id === source.id) return { draft: existing, stashed: null };
+        const stashed = existing ? await discardDraft(tx, existing) : null;
+        const draft = await insertDraftVersion(tx, {
+          planId: source.planId,
+          source,
+          createdBy: userId,
+          note: `Reverted from v${source.version}.`,
+        });
+        return { draft, stashed };
       });
 
       await writeAuditLog(db, {
-        actorId: getUserId(c),
+        actorId: userId,
         action: "allocation_version.revert",
         entityType: "allocation_version",
         entityId: draft.id,
-        metadata: { planId: source.planId, revertedFromVersionId: source.id, revertedFrom: source.version },
+        metadata: {
+          planId: source.planId,
+          revertedFromVersionId: source.id,
+          revertedFrom: source.version,
+          stashedVersion: stashed?.version ?? null,
+        },
       });
 
-      return c.json({ draft: await serializeVersionById(db, draft) }, 201);
+      return c.json({ draft: await serializeVersionById(db, draft), stashedVersion: stashed?.version ?? null }, 201);
     });
 }

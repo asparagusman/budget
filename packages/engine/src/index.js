@@ -18,6 +18,13 @@ export {
   countPaydays,
   resolveCycle,
   resolveVariant,
+  buildPaySegments,
+  payScheduleAt,
+  projectPaydaysAcross,
+  resolveCycleAcross,
+  planScheduleAdd,
+  planScheduleMove,
+  planScheduleRemove,
   windowLengthDays,
   addDaysIso,
   daysBetween,
@@ -28,6 +35,10 @@ export {
 /** @typedef {import("./calendar.js").PaySchedule} PaySchedule */
 /** @typedef {import("./calendar.js").VariantScheduleEntry} VariantScheduleEntry */
 /** @typedef {import("./calendar.js").VariantResolution} VariantResolution */
+/** @typedef {import("./calendar.js").PaySegment} PaySegment */
+/** @typedef {import("./calendar.js").ScheduleEntry} ScheduleEntry */
+/** @typedef {import("./calendar.js").ScheduleConflict} ScheduleConflict */
+/** @typedef {import("./calendar.js").SchedulePlan} SchedulePlan */
 
 export {
   projectInstances,
@@ -47,7 +58,16 @@ export {
 export { resolveVariableBudget, trailingAverageCents } from "./variable-costs.js";
 /** @typedef {import("./variable-costs.js").VariableBudgetRow} VariableBudgetRow */
 
-export { computeAllocation, diffAllocations, ALLOCATION_SECTIONS, sectionForStage } from "./allocation.js";
+export {
+  computeAllocation,
+  diffAllocations,
+  ALLOCATION_SECTIONS,
+  sectionForStage,
+  HOUSEHOLD_LINE_IDS,
+  composeAllocationLines,
+  householdStageGoals,
+  splitLeftover,
+} from "./allocation.js";
 /** @typedef {import("./allocation.js").Basis} Basis */
 /** @typedef {import("./allocation.js").AllocationLine} AllocationLine */
 /** @typedef {import("./allocation.js").AllocationInput} AllocationInput */

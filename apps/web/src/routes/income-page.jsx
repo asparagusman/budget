@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useId, useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useLocation, useNavigate, useSearch } from "@tanstack/react-router";
 import { addDaysIso, projectPaydays } from "@budget/engine";
@@ -7,6 +7,7 @@ import {
   CalendarClockIcon,
   CalendarRangeIcon,
   CopyIcon,
+  EyeIcon,
   GitCompareIcon,
   PlusIcon,
   Trash2Icon,
@@ -31,6 +32,16 @@ import { Textarea } from "@/components/ui/textarea.jsx";
 import { DataList, DataListRow } from "@/components/data-list.jsx";
 import { DatePicker } from "@/components/date-picker.jsx";
 import { Delta } from "@/components/delta.jsx";
+import { invalidateIncomeData } from "@/components/income/invalidate.js";
+import {
+  HOUSEHOLD_PAYDAY,
+  previewSearch,
+  scheduleLabel,
+  sharedPayCadence,
+  variantPaydaySentence,
+} from "@/components/income/payday.js";
+import { describeScheduleRemoval, planInUseFor, planSentence } from "@/components/income/schedule-effect.js";
+import { ScheduleEntryFormDialog } from "@/components/income/schedule-form.jsx";
 import { EmptyState } from "@/components/empty-state.jsx";
 import { CardsSkeleton, ListSkeleton, PanelSkeleton } from "@/components/loading.jsx";
 import { Skeleton } from "@/components/ui/skeleton.jsx";
@@ -42,6 +53,7 @@ import { InlineError, Notice } from "@/components/notice.jsx";
 import { PageHeader } from "@/components/page-header.jsx";
 import { PageSection } from "@/components/page-section.jsx";
 import { QueryError } from "@/components/query-error.jsx";
+import { Label } from "@/components/ui/label.jsx";
 import { useConfirm } from "@/components/confirm-dialog.jsx";
 import { api } from "@/lib/api.js";
 import { readApiError } from "@/lib/api-error.js";
@@ -49,9 +61,11 @@ import { registerCommands } from "@/lib/commands.js";
 import { CADENCES, CADENCE_LABELS } from "@/lib/constants.js";
 import { formatIsoDate, todayIso } from "@/lib/dates.js";
 import { colorFor, entityColors } from "@/lib/entity-colors.js";
+import { formatPayday } from "@/lib/plans.js";
 import { useSettings } from "@/lib/settings.jsx";
 import { cn } from "@/lib/utils.js";
 import {
+  allocationPlansQueryOptions,
   incomeResolveQueryOptions,
   incomeVariantsQueryOptions,
   paySchedulesQueryOptions,
@@ -63,13 +77,20 @@ import {
 /** @typedef {{ id: string, name: string }} Person */
 /** @typedef {{ perPay: Cents | null, perMonth: Cents, perYear: Cents }} CadenceTotals */
 /** @typedef {{ id: string, variantId: string, personId: string, label: string | null, amountCents: Cents, cadence: Cadence, notes: string | null, sortOrder: number }} IncomeLine */
-/** @typedef {{ id: string, name: string, notes: string | null, sortOrder: number, lines: IncomeLine[], totals: { perPersonCents: Record<string, CadenceTotals>, totalCents: CadenceTotals } }} IncomeVariant */
+/**
+ * `payScheduleId` is the variant's own payday (null: the household's) and
+ * `payCadence` the cadence its per-pay totals are in, which can differ from
+ * one variant to the next.
+ *
+ * @typedef {{ id: string, name: string, notes: string | null, sortOrder: number, payScheduleId: string | null, payCadence: Cadence | null, lines: IncomeLine[], totals: { perPersonCents: Record<string, CadenceTotals>, totalCents: CadenceTotals } }} IncomeVariant
+ */
 /** @typedef {{ id: string, variantId: string, startsOn: string, endsOn: string | null, notes: string | null }} ScheduleEntry */
 /** @typedef {{ kind: "overlap", variantIds: string[], from: string, to: string } | { kind: "gap", from: string, to: string }} VariantDiagnostic */
 /** @typedef {{ variantId: string | null, variant: IncomeVariant | null, diagnostics: VariantDiagnostic[] }} ResolveResult */
 /** @typedef {{ name: string, notes: string | null }} VariantFormData */
+/** @typedef {Partial<VariantFormData> & { payScheduleId?: string | null }} VariantPatch */
 /** @typedef {{ personId: string, label: string | null, amountCents: Cents, cadence: Cadence, notes: string | null }} IncomeLineFormData */
-/** @typedef {{ variantId: string, startsOn: string, endsOn: string | null, notes: string | null }} ScheduleFormData */
+/** @typedef {import("@/components/income/schedule-form.jsx").ScheduleFormData} ScheduleFormData */
 
 /** @param {Person[]} people @param {string} personId */
 function personName(people, personId) {
@@ -98,6 +119,11 @@ function NoPeopleNotice({ what }) {
 /** @param {IncomeVariant[]} variants @param {string} variantId */
 function variantName(variants, variantId) {
   return variants.find((v) => v.id === variantId)?.name ?? "Unknown variant";
+}
+
+/** @param {Cadence | null} cadence */
+function payCadenceName(cadence) {
+  return cadence ? CADENCE_LABELS[cadence] : "no pay schedule";
 }
 
 // UI-only calendar arithmetic for the schedule timeline's display window —
@@ -193,12 +219,14 @@ function TotalCell({ label, value }) {
 }
 
 /**
- * @param {{ totals: { perPersonCents: Record<string, CadenceTotals>, totalCents: CadenceTotals }, payCadenceLabel: string | null }} props
+ * The per-pay figure is in the variant's own cadence, so it says which.
+ *
+ * @param {{ totals: { perPersonCents: Record<string, CadenceTotals>, totalCents: CadenceTotals }, payCadence: Cadence | null }} props
  */
-function TotalsRow({ totals, payCadenceLabel }) {
+function TotalsRow({ totals, payCadence }) {
   return (
     <div className="mt-auto grid grid-cols-3 gap-2 border-t border-border pt-3">
-      <TotalCell label={`Per pay${payCadenceLabel ? ` (${payCadenceLabel})` : ""}`} value={totals.totalCents.perPay} />
+      <TotalCell label={`Per pay${payCadence ? ` (${payCadenceName(payCadence)})` : ""}`} value={totals.totalCents.perPay} />
       <TotalCell label="Per month" value={totals.totalCents.perMonth} />
       <TotalCell label="Per year" value={totals.totalCents.perYear} />
     </div>
@@ -216,12 +244,11 @@ function TotalsRow({ totals, payCadenceLabel }) {
  *   resolution: { variantId: string | null, variant: IncomeVariant | null, diagnostics: VariantDiagnostic[] } | undefined,
  *   isLoading: boolean,
  *   variants: IncomeVariant[],
- *   payCadenceLabel: string | null,
  *   override: IncomeVariant | null,
  *   onClearOverride: () => void,
  * }} props
  */
-function ActiveVariantBanner({ resolution, isLoading, variants, payCadenceLabel, override, onClearOverride }) {
+function ActiveVariantBanner({ resolution, isLoading, variants, override, onClearOverride }) {
   if (isLoading) {
     // The card itself stays still and only its lines pulse, the same as every
     // other placeholder: a whole white card pulsing on a near-white page read
@@ -290,7 +317,7 @@ function ActiveVariantBanner({ resolution, isLoading, variants, payCadenceLabel,
                 <Money value={shown.totals.totalCents.perMonth} />
               )}
               <span className="ml-1.5 text-base font-medium text-text-muted">
-                {shown.totals.totalCents.perPay != null ? `per pay (${payCadenceLabel})` : "per month"}
+                {shown.totals.totalCents.perPay != null ? `per pay (${payCadenceName(shown.payCadence)})` : "per month"}
               </span>
             </p>
           </div>
@@ -476,136 +503,6 @@ function IncomeLineFormDialog({ open, onOpenChange, people, submitting, onSubmit
           {error ? <InlineError>{error}</InlineError> : null}
           <DialogFooter>
             <Button type="submit" disabled={submitting || people.length === 0}>
-              {submitting ? "Saving…" : "Save"}
-            </Button>
-          </DialogFooter>
-        </form>
-      </DialogContent>
-    </Dialog>
-  );
-}
-
-/**
- * @param {{
- *   open: boolean,
- *   onOpenChange: (open: boolean) => void,
- *   entry: ScheduleEntry | null,
- *   variants: IncomeVariant[],
- *   submitting: boolean,
- *   onSubmit: (data: ScheduleFormData) => Promise<void>,
- *   onDelete: (() => void) | null,
- * }} props
- */
-function ScheduleEntryFormDialog({ open, onOpenChange, entry, variants, submitting, onSubmit, onDelete }) {
-  const { locale } = useSettings();
-  const [variantId, setVariantId] = useState("");
-  const [startsOn, setStartsOn] = useState(todayIso());
-  const [openEnded, setOpenEnded] = useState(true);
-  const [endsOn, setEndsOn] = useState(todayIso());
-  const [notes, setNotes] = useState("");
-  const [error, setError] = useState(/** @type {string | null} */ (null));
-
-  useEffect(() => {
-    if (!open) return;
-    setVariantId(entry?.variantId ?? variants[0]?.id ?? "");
-    setStartsOn(entry?.startsOn ?? todayIso());
-    setOpenEnded(entry ? entry.endsOn === null : true);
-    setEndsOn(entry?.endsOn ?? todayIso());
-    setNotes(entry?.notes ?? "");
-    setError(null);
-  }, [open, entry, variants]);
-
-  /** @param {import("react").FormEvent} e */
-  async function handleSubmit(e) {
-    e.preventDefault();
-    setError(null);
-    if (!variantId) {
-      setError("Choose a variant.");
-      return;
-    }
-    if (!openEnded && endsOn <= startsOn) {
-      setError("End date must be after the start date.");
-      return;
-    }
-    // Always includes `variantId`, even when editing — the PATCH schema
-    // (zod/variant-schedule.js) has no such field, so Zod's default "strip
-    // unknown keys" behaviour drops it there; uniform shape here means one
-    // `ScheduleFormData` type instead of a create/update union.
-    const data = { variantId, startsOn, endsOn: openEnded ? null : endsOn, notes: notes.trim() || null };
-    try {
-      await onSubmit(data);
-      onOpenChange(false);
-    } catch (err) {
-      setError(/** @type {Error} */ (err).message);
-    }
-  }
-
-  return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent>
-        <DialogHeader>
-          <DialogTitle>{entry ? "Edit schedule entry" : "Add schedule entry"}</DialogTitle>
-          <DialogDescription>Tells the app which variant is active over this date range.</DialogDescription>
-        </DialogHeader>
-        <form onSubmit={handleSubmit} className="flex flex-col gap-4">
-          {!entry ? (
-            <FieldRow label="Variant" htmlFor="entry-variant">
-              <Select value={variantId} onValueChange={setVariantId}>
-                <SelectTrigger id="entry-variant" className="w-full">
-                  <SelectValue placeholder="Choose a variant" />
-                </SelectTrigger>
-                <SelectContent>
-                  {variants.map((v) => (
-                    <SelectItem key={v.id} value={v.id}>
-                      {v.name}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            </FieldRow>
-          ) : (
-            <p className="text-sm text-text-muted">{variantName(variants, entry.variantId)}</p>
-          )}
-          <FieldRow label="Starts on" htmlFor="entry-starts">
-            <DatePicker id="entry-starts" value={startsOn} onChange={setStartsOn} />
-          </FieldRow>
-          <FieldRow
-            label="Open-ended"
-            htmlFor="entry-open-ended"
-            hint='"This variant, from here on." Turn off to set an end date.'
-          >
-            <Switch id="entry-open-ended" checked={openEnded} onCheckedChange={setOpenEnded} />
-          </FieldRow>
-          {/* "Ends on" is exclusive — the variant stops at the start of that
-              day — but reads as inclusive, so "ends 30 Jun" beside "starts
-              1 Jul" quietly left 30 June with no variant at all. The hint
-              names the last day actually covered, and how to hand over. */}
-          {!openEnded ? (
-            <FieldRow
-              label="Ends on"
-              htmlFor="entry-ends"
-              hint={
-                <>
-                  Not included: this variant stops at the start of that day.
-                  {endsOn > startsOn ? ` Last day covered: ${formatIsoDate(addDaysIso(endsOn, -1), locale)}.` : ""} To hand
-                  over without a gap, use the next entry&apos;s start date here.
-                </>
-              }
-            >
-              <DatePicker id="entry-ends" value={endsOn} onChange={setEndsOn} />
-            </FieldRow>
-          ) : null}
-          <FieldRow label="Notes" htmlFor="entry-notes" hint="Optional.">
-            <Textarea id="entry-notes" value={notes} onChange={(e) => setNotes(e.target.value)} rows={2} />
-          </FieldRow>
-          {error ? <InlineError>{error}</InlineError> : null}
-          <DialogFooter className={onDelete ? "sm:justify-between!" : undefined}>
-            {onDelete ? (
-              <Button type="button" variant="ghost" className="text-text-muted hover:text-text" onClick={onDelete}>
-                Delete
-              </Button>
-            ) : null}
-            <Button type="submit" disabled={submitting}>
               {submitting ? "Saving…" : "Save"}
             </Button>
           </DialogFooter>
@@ -926,14 +823,20 @@ function ScheduleTimelineMobile({ entries, variants, onEditEntry }) {
  * Pick two variants, see the per-pay and per-month difference — informational
  * only, no button writes anything (phases/05-income.md "Variant comparison").
  *
- * @param {{ variants: IncomeVariant[], people: Person[], payCadenceLabel: string | null }} props
+ * Each variant's per-pay figure is in its own cadence. Two on different
+ * paydays can't be subtracted per pay, so they are compared per month, and
+ * the panel says so.
+ *
+ * @param {{ variants: IncomeVariant[], people: Person[] }} props
  */
-function ComparisonPanel({ variants, people, payCadenceLabel }) {
+function ComparisonPanel({ variants, people }) {
   const [aId, setAId] = useState(variants[0]?.id ?? "");
   const [bId, setBId] = useState(variants[1]?.id ?? variants[0]?.id ?? "");
 
   const a = variants.find((v) => v.id === aId) ?? null;
   const b = variants.find((v) => v.id === bId) ?? null;
+  const sharedCadence = a && b ? sharedPayCadence(a, b) : null;
+  const perMonthBecauseDifferent = a !== null && b !== null && sharedCadence === null && (a.payCadence !== null || b.payCadence !== null);
 
   const personIds = Array.from(
     new Set([...(a ? Object.keys(a.totals.perPersonCents) : []), ...(b ? Object.keys(b.totals.perPersonCents) : [])]),
@@ -977,7 +880,9 @@ function ComparisonPanel({ variants, people, payCadenceLabel }) {
           {personIds.map((personId) => {
             const aTotals = a.totals.perPersonCents[personId];
             const bTotals = b.totals.perPersonCents[personId];
-            const diff = (aTotals?.perPay ?? aTotals?.perMonth ?? 0) - (bTotals?.perPay ?? bTotals?.perMonth ?? 0);
+            const diff = sharedCadence
+              ? (aTotals?.perPay ?? 0) - (bTotals?.perPay ?? 0)
+              : (aTotals?.perMonth ?? 0) - (bTotals?.perMonth ?? 0);
             return (
               <div key={personId} className="flex items-center justify-between text-sm">
                 <span className="text-text">{personName(people, personId)}</span>
@@ -987,16 +892,22 @@ function ComparisonPanel({ variants, people, payCadenceLabel }) {
           })}
           <div className="flex items-center justify-between border-t border-border pt-2 text-sm font-semibold">
             <span className="text-text">
-              Total {a.totals.totalCents.perPay != null ? `per pay (${payCadenceLabel})` : "per month"}
+              Total {sharedCadence ? `per pay (${payCadenceName(sharedCadence)})` : "per month"}
             </span>
             <Delta
               value={
-                (a.totals.totalCents.perPay ?? a.totals.totalCents.perMonth) -
-                (b.totals.totalCents.perPay ?? b.totals.totalCents.perMonth)
+                sharedCadence
+                  ? (a.totals.totalCents.perPay ?? 0) - (b.totals.totalCents.perPay ?? 0)
+                  : a.totals.totalCents.perMonth - b.totals.totalCents.perMonth
               }
               kind="cents"
             />
           </div>
+          {perMonthBecauseDifferent ? (
+            <p className="text-xs text-text-muted">
+              {a.name} and {b.name} are paid on different cycles ({payCadenceName(a.payCadence)} and {payCadenceName(b.payCadence)}), so they are compared per month.
+            </p>
+          ) : null}
         </div>
       ) : (
         <p className="text-sm text-text-muted">Choose two variants to compare.</p>
@@ -1014,19 +925,55 @@ function ComparisonPanel({ variants, people, payCadenceLabel }) {
  *   variant: IncomeVariant,
  *   isActive: boolean,
  *   people: Person[],
- *   payCadenceLabel: string | null,
+ *   paySchedules: PaySchedule[],
+ *   hasRun: boolean,
+ *   plan: { id: string, name: string } | null | undefined,
+ *   previewParams: { income: string, on?: string, plan?: string },
  *   duplicating: boolean,
- *   onUpdate: (patch: Partial<VariantFormData>) => Promise<unknown>,
+ *   onUpdate: (patch: VariantPatch) => Promise<unknown>,
  *   onDuplicate: () => void,
  *   onArchive: () => void,
  *   onAddLine: () => void,
  *   onUpdateLine: (id: string, patch: Partial<IncomeLineFormData>) => Promise<unknown>,
  *   onDeleteLine: (id: string) => void,
  * }} props `duplicating` disables Duplicate while a copy is being made — a
- *   double click used to make two.
+ *   double click used to make two. `hasRun` is whether the schedule has ever had
+ *   it running. `plan` is the plan this variant uses, null
+ *   when it has none, undefined while that is still loading.
  */
-function VariantCard({ variant, isActive, people, payCadenceLabel, duplicating, onUpdate, onDuplicate, onArchive, onAddLine, onUpdateLine, onDeleteLine }) {
+function VariantCard({ variant, isActive, people, paySchedules, hasRun, plan, previewParams, duplicating, onUpdate, onDuplicate, onArchive, onAddLine, onUpdateLine, onDeleteLine }) {
   const cadenceOptions = CADENCES.map((c) => ({ value: c, label: CADENCE_LABELS[c] }));
+  const { locale } = useSettings();
+  const today = todayIso();
+  const confirm = useConfirm();
+  // The phone's sheet and the hidden desktop card can both show one variant, so
+  // its id alone isn't unique on the page.
+  const paydayId = useId();
+
+  /**
+   * The payday belongs to the variant, so changing it moves every payday it
+   * ever had, not only the next ones. Said first when there are past ones to
+   * move, with the way to leave them alone.
+   *
+   * @param {string | null} payScheduleId
+   */
+  async function changePayday(payScheduleId) {
+    if (hasRun) {
+      const ok = await confirm({
+        title: `Change ${variant.name}'s payday?`,
+        description: `${variant.name} has already run, and its past paydays move too, so spending you entered against them may no longer line up. To leave the past as it was, duplicate this variant, set the payday on the copy, and schedule the copy from the day it changes.`,
+        confirmLabel: "Change it",
+      });
+      if (!ok) return;
+    }
+    try {
+      await onUpdate({ payScheduleId });
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Something went wrong.");
+    }
+  }
+
+  const ownPayday = variant.payScheduleId && paySchedules.some((s) => s.id === variant.payScheduleId) ? variant.payScheduleId : null;
   return (
     <div
       className={cn(
@@ -1134,7 +1081,41 @@ function VariantCard({ variant, isActive, people, payCadenceLabel, duplicating, 
         Add line
       </Button>
 
-      <TotalsRow totals={variant.totals} payCadenceLabel={payCadenceLabel} />
+      <div className="flex flex-col gap-3 border-t border-border pt-3">
+        <div className="flex flex-col gap-1.5">
+          <Label htmlFor={paydayId}>Payday</Label>
+          {/* One field, one request: the PATCH carries payScheduleId and
+              nothing else, so it can't overwrite what's typed elsewhere. */}
+          <Select
+            value={ownPayday ?? HOUSEHOLD_PAYDAY}
+            onValueChange={(value) => void changePayday(value === HOUSEHOLD_PAYDAY ? null : value)}
+          >
+            <SelectTrigger id={paydayId} className="w-full">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value={HOUSEHOLD_PAYDAY}>Same as the household</SelectItem>
+              {paySchedules.map((s) => (
+                <SelectItem key={s.id} value={s.id}>
+                  {scheduleLabel(s, people)}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+          <p className="text-xs text-text-muted">{variantPaydaySentence(variant, paySchedules, people, { locale, today })}</p>
+        </div>
+        <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2">
+          {plan !== undefined ? <p className="min-w-0 text-sm text-text-muted">{planSentence(variant.name, plan)}</p> : <span />}
+          <Button asChild size="sm" variant="outline">
+            <Link to="/allocation" search={previewParams}>
+              <EyeIcon />
+              Preview a plan
+            </Link>
+          </Button>
+        </div>
+      </div>
+
+      <TotalsRow totals={variant.totals} payCadence={variant.payCadence} />
     </div>
   );
 }
@@ -1147,10 +1128,13 @@ function VariantCard({ variant, isActive, people, payCadenceLabel, duplicating, 
  *   variant: IncomeVariant | null,
  *   isActive: boolean,
  *   people: Person[],
- *   payCadenceLabel: string | null,
+ *   paySchedules: PaySchedule[],
+ *   hasRun: boolean,
+ *   plan: { id: string, name: string } | null | undefined,
+ *   previewParams: { income: string, on?: string, plan?: string },
  *   duplicating: boolean,
  *   onOpenChange: (open: boolean) => void,
- *   onUpdate: (patch: Partial<VariantFormData>) => Promise<unknown>,
+ *   onUpdate: (patch: VariantPatch) => Promise<unknown>,
  *   onDuplicate: () => void,
  *   onArchive: () => void,
  *   onAddLine: () => void,
@@ -1343,29 +1327,32 @@ function PayScheduleFormDialog({ open, onOpenChange, schedule, hasPrimary, peopl
  * @param {{
  *   people: Person[],
  *   peopleMissing: boolean,
+ *   variants: IncomeVariant[],
  *   schedules: PaySchedule[],
  *   isLoading: boolean,
  *   error: Error | null,
  *   onRetry: () => unknown,
  * }} props `peopleMissing` — people have loaded and there are none, which
- *   is what disables adding a schedule.
+ *   is what disables adding a schedule. `variants` — to say which ones each
+ *   schedule is the payday of.
  */
-function PaySchedulesPanel({ people, peopleMissing, schedules, isLoading, error, onRetry }) {
+function PaySchedulesPanel({ people, peopleMissing, variants, schedules, isLoading, error, onRetry }) {
   const confirm = useConfirm();
   const { locale } = useSettings();
   const queryClient = useQueryClient();
   const [formOpen, setFormOpen] = useState(false);
   const [editing, setEditing] = useState(/** @type {PaySchedule | null} */ (null));
+  // Kept on the panel, not just toasted: a refusal names the variants to move
+  // first, and a toast is gone before that has been acted on.
+  const [archiveError, setArchiveError] = useState(/** @type {string | null} */ (null));
   const hasPrimary = schedules.some((s) => s.isPrimary);
 
   // Every "per pay" figure on this page — the variant cards' totals, the
-  // banner — is quoted in the primary schedule's cadence, and comes back
-  // from the server already converted. Refetching only the schedules left
-  // them all on the old cadence until something else happened to reload.
+  // banner — is quoted in a pay schedule's cadence, and comes back from the
+  // server already converted. Refetching only the schedules left them all on
+  // the old cadence until something else happened to reload.
   function invalidateSchedules() {
-    queryClient.invalidateQueries({ queryKey: ["pay-schedules"] });
-    queryClient.invalidateQueries({ queryKey: ["income-variants"] });
-    queryClient.invalidateQueries({ queryKey: ["income-resolve"] });
+    return invalidateIncomeData(queryClient);
   }
 
   const createMutation = useMutation({
@@ -1398,11 +1385,13 @@ function PaySchedulesPanel({ people, peopleMissing, schedules, isLoading, error,
       if (!res.ok) throw new Error(await readApiError(res));
       return res.json();
     },
+    onMutate: () => setArchiveError(null),
     onSuccess: () => {
       invalidateSchedules();
       toast.success("Pay schedule archived.");
     },
-    onError: (err) => toast.error(err.message),
+    // The API refuses while an income is paid on it, in plain words.
+    onError: (err) => setArchiveError(err.message),
   });
 
   useEffect(
@@ -1448,8 +1437,8 @@ function PaySchedulesPanel({ people, peopleMissing, schedules, isLoading, error,
         title="Pay schedules"
         description={
           <>
-            One known payday per person. Everything on this page quoted &ldquo;per pay&rdquo; uses the primary
-            schedule&apos;s cadence.
+            One known payday per person. An income variant is paid on its own schedule if you pick one for it, and
+            on the primary schedule otherwise.
           </>
         }
         actions={
@@ -1471,6 +1460,7 @@ function PaySchedulesPanel({ people, peopleMissing, schedules, isLoading, error,
             so on first run the screen offered two dead buttons and no way
             forward. */}
         {peopleMissing ? <NoPeopleNotice what="Pay schedules" /> : null}
+        {archiveError ? <Notice kind="error">{archiveError}</Notice> : null}
         {isLoading ? (
           <ListSkeleton rows={2} label="Loading pay schedules" />
         ) : error ? (
@@ -1501,6 +1491,7 @@ function PaySchedulesPanel({ people, peopleMissing, schedules, isLoading, error,
           <ul className="flex flex-col divide-y divide-border overflow-hidden rounded-(--radius-card) bg-surface shadow-(--shadow-card)">
             {schedules.map((schedule) => {
               const next = nextPayday(schedule);
+              const usedBy = variants.filter((v) => v.payScheduleId === schedule.id).map((v) => v.name);
               return (
                 <li key={schedule.id} className="flex items-center justify-between gap-3 py-2.5 pr-2 pl-4">
                   <div className="min-w-0">
@@ -1513,6 +1504,7 @@ function PaySchedulesPanel({ people, peopleMissing, schedules, isLoading, error,
                       {next ? ` · next ${formatIsoDate(next, locale)}` : ""}
                       <span className="text-text-subtle"> · anchored {formatIsoDate(schedule.anchorDate, locale)}</span>
                     </p>
+                    {usedBy.length > 0 ? <p className="text-xs text-text-muted">Payday for {usedBy.join(", ")}</p> : null}
                   </div>
                   <div className="flex shrink-0 items-center">
                     <Button
@@ -1606,17 +1598,30 @@ export function IncomePage() {
   const schedule = scheduleQuery.data ?? [];
   const paySchedules = payScheduleQuery.data ?? [];
   const primarySchedule = paySchedules.find((s) => s.isPrimary) ?? null;
-  const payCadenceLabel = primarySchedule ? CADENCE_LABELS[primarySchedule.cadence] : null;
   const overrideVariant = search.variant ? (variants.find((v) => v.id === search.variant) ?? null) : null;
+  const today = todayIso();
+  const { locale } = useSettings();
+
+  // Loaded for the plan each variant uses and the one that comes with a
+  // schedule change. A failure only leaves those lines out: nothing on this
+  // page needs them to work.
+  const plansQuery = useQuery(allocationPlansQueryOptions(today));
+  const plans = plansQuery.data?.plans;
+  const planOf = (/** @type {string} */ variantId) => (plans ? planInUseFor(plans, variantId) : undefined);
+  const hasRun = (/** @type {string} */ variantId) => schedule.some((e) => e.variantId === variantId && e.startsOn < today);
+  const previewParamsOf = (/** @type {string} */ variantId) =>
+    previewSearch({ variantId, entries: schedule, today, planId: planOf(variantId)?.id ?? null });
+  // The pay-cycle notice only matters to a variant with no payday of its own
+  // and no primary schedule to fall back on.
+  const lacksPayCycle = !primarySchedule && variants.some((v) => v.payCadence === null);
 
   // Returned, not just fired: a mutation whose `onSuccess` hands back this
   // promise doesn't settle until the fresh data is in, which is what lets an
   // inline field hold the typed value until the card can show the saved one.
+  // A line or a variant moves per-pay figures, the plan's transfers and the
+  // dashboard as much as a schedule change does, so they all go together.
   function invalidateIncome() {
-    return Promise.all([
-      queryClient.invalidateQueries({ queryKey: ["income-variants"] }),
-      queryClient.invalidateQueries({ queryKey: ["income-resolve"] }),
-    ]);
+    return invalidateIncomeData(queryClient);
   }
 
   const createVariant = useMutation({
@@ -1634,7 +1639,7 @@ export function IncomePage() {
   // One field at a time, from the card. No toast: the field itself shows the
   // change, and a toast per keystroke-and-Enter would be noise.
   const updateVariant = useMutation({
-    mutationFn: async (/** @type {{ id: string, data: Partial<VariantFormData> }} */ { id, data }) => {
+    mutationFn: async (/** @type {{ id: string, data: VariantPatch }} */ { id, data }) => {
       const res = await api["income-variants"][":id"].$patch({ param: { id }, json: data });
       if (!res.ok) throw new Error(await readApiError(res));
       return res.json();
@@ -1697,8 +1702,23 @@ export function IncomePage() {
   });
 
   function invalidateSchedule() {
-    queryClient.invalidateQueries({ queryKey: ["variant-schedule"] });
-    queryClient.invalidateQueries({ queryKey: ["income-resolve"] });
+    return invalidateIncomeData(queryClient);
+  }
+
+  /** @param {string} id */
+  async function confirmDeleteEntry(id) {
+    const words = {
+      entries: schedule,
+      id,
+      nameOf: (/** @type {string} */ variantId) => variantName(variants, variantId),
+      format: (/** @type {string} */ iso) => formatPayday(iso, locale, today),
+    };
+    const { sentences } = describeScheduleRemoval(words);
+    return confirm({
+      title: "Delete this schedule entry?",
+      description: sentences.length > 0 ? sentences.join(" ") : "It stops being scheduled.",
+      confirmLabel: "Delete",
+    });
   }
 
   const createSchedule = useMutation({
@@ -1828,7 +1848,6 @@ export function IncomePage() {
           resolution={resolveQuery.data}
           isLoading={resolveQuery.isLoading}
           variants={variants}
-          payCadenceLabel={payCadenceLabel}
           override={overrideVariant}
           onClearOverride={() =>
             navigate({
@@ -1839,9 +1858,9 @@ export function IncomePage() {
         />
       )}
 
-      {!payCadenceLabel && payScheduleQuery.isSuccess ? (
+      {lacksPayCycle && payScheduleQuery.isSuccess ? (
         <div className="rounded-(--radius-card) bg-surface-muted p-3 text-sm text-text-muted">
-          No primary pay schedule is set, so per-pay figures aren&apos;t available yet — only per-month and per-year.{" "}
+          No primary pay schedule is set, so some incomes have no per-pay figure yet — only per-month and per-year.{" "}
           <Button
             variant="link"
             className="h-auto p-0"
@@ -1919,7 +1938,10 @@ export function IncomePage() {
                   variant={variant}
                   isActive={resolveQuery.data?.variantId === variant.id}
                   people={people}
-                  payCadenceLabel={payCadenceLabel}
+                  paySchedules={paySchedules}
+                  hasRun={hasRun(variant.id)}
+                  plan={planOf(variant.id)}
+                  previewParams={previewParamsOf(variant.id)}
                   onUpdate={(data) => updateVariant.mutateAsync({ id: variant.id, data })}
                   duplicating={duplicateVariant.isPending}
                   onDuplicate={() => duplicateVariant.mutate(variant.id)}
@@ -1942,7 +1964,9 @@ export function IncomePage() {
                       {resolveQuery.data?.variantId === variant.id ? <Badge variant="secondary">Active</Badge> : null}
                     </span>
                   }
-                  secondary={`${variant.lines.length} line${variant.lines.length === 1 ? "" : "s"}`}
+                  secondary={`${variant.lines.length} line${variant.lines.length === 1 ? "" : "s"} · ${
+                    variant.totals.totalCents.perPay != null ? `per pay (${payCadenceName(variant.payCadence)})` : "per month"
+                  }`}
                   trailing={
                     variant.totals.totalCents.perPay != null ? (
                       <Money value={variant.totals.totalCents.perPay} />
@@ -1959,7 +1983,7 @@ export function IncomePage() {
 
       {variants.length >= 2 ? (
         <PageSection id="income-comparison" title="Compare variants">
-          <ComparisonPanel variants={variants} people={people} payCadenceLabel={payCadenceLabel} />
+          <ComparisonPanel variants={variants} people={people} />
         </PageSection>
       ) : null}
 
@@ -1969,6 +1993,7 @@ export function IncomePage() {
       <PaySchedulesPanel
         people={people}
         peopleMissing={peopleMissing}
+        variants={variants}
         schedules={paySchedules}
         isLoading={payScheduleQuery.isLoading}
         error={payScheduleQuery.error}
@@ -1998,7 +2023,11 @@ export function IncomePage() {
         open={scheduleForm !== null}
         onOpenChange={(open) => !open && setScheduleForm(null)}
         entry={scheduleForm?.entry ?? null}
+        entries={schedule}
         variants={variants}
+        paySchedules={paySchedules}
+        plans={plans}
+        today={today}
         submitting={createSchedule.isPending || updateSchedule.isPending}
         onSubmit={async (data) => {
           if (scheduleForm?.entry) {
@@ -2012,12 +2041,7 @@ export function IncomePage() {
             ? () => {
                 const entry = scheduleForm.entry;
                 if (!entry) return;
-                confirm({
-                  title: "Delete this schedule entry?",
-                  description:
-                    "The window it covers stops resolving to its variant — dates inside it fall through to whatever else covers them, or to nothing.",
-                  confirmLabel: "Delete",
-                }).then((ok) => {
+                confirmDeleteEntry(entry.id).then((ok) => {
                   if (!ok) return;
                   deleteSchedule.mutate(entry.id);
                   setScheduleForm(null);
@@ -2031,7 +2055,10 @@ export function IncomePage() {
         variant={detailVariant}
         isActive={detailVariant !== null && resolveQuery.data?.variantId === detailVariant.id}
         people={people}
-        payCadenceLabel={payCadenceLabel}
+        paySchedules={paySchedules}
+        hasRun={detailVariant !== null && hasRun(detailVariant.id)}
+        plan={detailVariant ? planOf(detailVariant.id) : null}
+        previewParams={previewParamsOf(detailVariant?.id ?? "")}
         onOpenChange={(open) => !open && setDetailVariantId(null)}
         onUpdate={async (data) => {
           if (detailVariant) await updateVariant.mutateAsync({ id: detailVariant.id, data });

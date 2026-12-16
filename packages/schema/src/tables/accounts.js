@@ -23,6 +23,10 @@ export const accounts = pgTable(
     // gross income rather than money actually moved. Get this flag wrong
     // and the whole allocation looks wrong.
     isIncomeLanding: boolean("is_income_landing").notNull().default(false),
+    // The account essentials and the leftover are sent to. Same shape as the
+    // landing flag: one live account, enforced below. None set: both stay in
+    // the landing account and the allocation warns.
+    isSpending: boolean("is_spending").notNull().default(false),
     // 0.050000 = 5% p.a.; null for accounts with no compounding assumption
     // (transaction, external). Only stored here — phase 09's projections and
     // goal ETAs are the only consumers. `mode: "number"` — 9 significant
@@ -53,5 +57,9 @@ export const accounts = pgTable(
     uniqueIndex("accounts_income_landing_unique")
       .on(table.isIncomeLanding)
       .where(sql`${table.isIncomeLanding} AND ${table.archivedAt} IS NULL`),
+    // The same guarantee for the spending account, live accounts only.
+    uniqueIndex("accounts_spending_unique")
+      .on(table.isSpending)
+      .where(sql`${table.isSpending} AND ${table.archivedAt} IS NULL`),
   ],
 );

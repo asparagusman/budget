@@ -1,5 +1,4 @@
 import { z } from "zod";
-import { allocationBasis } from "../tables/allocation.js";
 import { cadence } from "../tables/pay-schedules.js";
 
 const isoDate = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "Use YYYY-MM-DD.");
@@ -8,10 +7,6 @@ const allocationPlanFields = {
   name: z.string().trim().min(1, "Name is required").max(160),
   incomeVariantId: z.string().uuid(),
 };
-
-export const createAllocationPlanSchema = z.object(allocationPlanFields);
-
-/** @typedef {z.infer<typeof createAllocationPlanSchema>} CreateAllocationPlanInput */
 
 // PATCH /allocation-plans/:id — all fields optional so a caller can send
 // just one. Changing `incomeVariantId` is legitimate (the operator renamed
@@ -26,62 +21,62 @@ export const updateAllocationPlanSchema = z
 /** @typedef {z.infer<typeof updateAllocationPlanSchema>} UpdateAllocationPlanInput */
 
 // `value`'s meaning depends on `basis` (percentage / cents per month /
-// weight / ignored) — see packages/schema/src/tables/allocation.js. Which
-// bases require it and which forbid it is a semantic rule rather than a
-// shape rule, so it lives in apps/api/src/lib/allocation.js's
-// `basisValueError`, the same split as bills' `amountModelFieldError`.
-// `max` keeps a value inside numeric(12,4); negatives are rejected outright
-// — an allocation line that takes money back out of a destination is not a
-// thing this app models.
+// weight) — see packages/schema/src/tables/allocation.js. Which bases
+// require it and which forbid it is a semantic rule rather than a shape
+// rule, so it lives in apps/api/src/lib/allocation.js's `basisValueError`,
+// the same split as bills' `amountModelFieldError`. `max` keeps a value
+// inside numeric(12,4); negatives are rejected outright — an allocation line
+// that takes money back out of a destination is not a thing this app models.
+//
+// A plan stores its middle section only, so there is no `stage` and the two
+// `from_*` bases are not accepted: costs and leftover are built on every
+// compute. `sweep` stays only so a plan that already holds one still saves.
 const allocationLineFields = {
-  // 1, 2 or 3 — the three fixed sections, nothing else. It was `max(99)` while
-  // stages were an open-ended list the operator could add to; they are now a
-  // closed set of named sections (Bills & Essentials / Save, Invest & Give /
-  // Leftover), so a stage 4 is a bug in the caller rather than a plan shape
-  // this app can render.
-  stage: z.number().int().min(1).max(3),
   label: z.string().trim().min(1, "Label is required").max(160),
-  basis: z.enum(allocationBasis.enumValues),
+  basis: z.enum(["pct_of_gross", "pct_of_remaining", "fixed_amount", "sweep"]),
   value: z.number().min(0).max(99_999_999).nullable(),
   goalPct: z.number().min(0).max(100).nullable().optional(),
   accountId: z.string().uuid(),
   sortOrder: z.number().int().default(0),
 };
 
-// A goal on a whole section — see packages/schema/src/tables/allocation.js.
-// Sent on the same body as the lines, not a route of its own: one autosave
-// carries the whole draft, so a section goal and the lines it is measured
-// against can never land half-applied.
-const allocationStageGoalFields = {
-  stage: z.number().int().min(1).max(3),
-  goalPct: z.number().min(0).max(100),
-};
+export const allocationLineSchema = z.object(allocationLineFields);
+
+// `lines` and `copyFromPlanId` are the two ways to start a plan with
+// something in it; with neither the plan opens empty. They are not on the
+// PATCH schema: a plan's lines change through its draft.
+export const createAllocationPlanSchema = z.object({
+  ...allocationPlanFields,
+  copyFromPlanId: z.string().uuid().optional(),
+  lines: z.array(allocationLineSchema).max(200).optional(),
+});
 
 // PUT /allocation-versions/:id/lines — a bulk replace of one draft's lines,
 // never a per-line PATCH. The editor holds the whole draft in memory and
-// autosaves it, and a partial write would let a reorder or a stage move land
-// half-applied.
+// autosaves it, and a partial write would let a reorder land half-applied.
 export const replaceAllocationLinesSchema = z.object({
-  lines: z.array(z.object(allocationLineFields)).max(200),
-  // Optional so an older client (or a caller that only means to move a line)
-  // is not forced to restate the goals; absent means "leave them alone",
-  // an empty array means "clear them". At most one row per section, enforced
-  // here as well as by the table's unique index — a duplicated stage would
-  // otherwise reach the database as a 500 rather than a 400 naming the field.
-  stageGoals: z
-    .array(z.object(allocationStageGoalFields))
-    .max(3)
-    .refine((rows) => new Set(rows.map((r) => r.stage)).size === rows.length, {
-      message: "One goal per section at most.",
-    })
-    .optional(),
+  lines: z.array(allocationLineSchema).max(200),
+  // The `revision` the save started from. Different from the stored one means
+  // another device saved since, and the API answers 409 `draft_changed`.
+  // Required: only a tab still open from before this existed leaves it out, and
+  // that tab would overwrite whatever it can't see.
+  baseRevision: z
+    .number({ error: "This page is out of date. Reload it, then make the change again." })
+    .int()
+    .min(0),
 });
+
+// POST /allocation-plans/:id/stash — lines one device is giving up for another
+// device's copy, kept in the plan's history instead of being dropped.
+export const stashAllocationLinesSchema = z.object({
+  lines: z.array(allocationLineSchema).max(200),
+});
+
+/** @typedef {z.infer<typeof createAllocationPlanSchema>} CreateAllocationPlanInput */
 
 /** @typedef {z.infer<typeof replaceAllocationLinesSchema>} ReplaceAllocationLinesInput */
 
 /** @typedef {z.infer<typeof replaceAllocationLinesSchema>["lines"][number]} AllocationLineInput */
-
-/** @typedef {{ stage: number, goalPct: number }} AllocationStageGoalInput */
 
 // POST /allocation-plans/:id/draft/apply — the note is the operator's own
 // "why", stored on the version that becomes active. `on` is the date the
@@ -149,9 +144,53 @@ export const allocationComputeQuerySchema = z.object({
 
 /** @typedef {z.infer<typeof allocationComputeQuerySchema>} AllocationComputeQuery */
 
+// `variantId` previews the plan on another variant's income and payday.
 export const allocationPreviewQuerySchema = z.object({
   planId: z.string().uuid(),
   on: isoDate.optional(),
+  variantId: z.string().uuid().optional(),
+  // The browser's own calendar day, for what is in force now. The server's
+  // clock can sit in another zone, and on a payday morning it would still say
+  // the variant that ended yesterday.
+  today: isoDate.optional(),
 });
 
 /** @typedef {z.infer<typeof allocationPreviewQuerySchema>} AllocationPreviewQuery */
+
+export const allocationPlansQuerySchema = z.object({
+  on: isoDate.optional(),
+});
+
+/** @typedef {z.infer<typeof allocationPlansQuerySchema>} AllocationPlansQuery */
+
+// POST /allocation/bank — records what the bank is now set to. `on` defaults
+// to today in the handler.
+export const recordBankTransfersSchema = z.object({
+  on: isoDate.optional(),
+});
+
+/** @typedef {z.infer<typeof recordBankTransfersSchema>} RecordBankTransfersInput */
+
+// The settings key holding what the household last told the bank, one for
+// the whole household rather than one per plan. Dashboard drift and the
+// "Transfers to change" list compare the live figures against it.
+export const BANK_RECORD_KEY = "bankTransfers";
+
+// `from` is the day the amounts took (or take) effect at the bank. A record made
+// ahead of a payday starts later than today, and until it does the bank still
+// holds what it held: that is `before`. Without it, saying "set for 6 January"
+// would erase what the bank has now, and with it any change still to be made.
+// The snapshot is the same shape a version stores at apply.
+const bankAmounts = {
+  from: isoDate,
+  planId: z.string().uuid(),
+  versionId: z.string().uuid(),
+  snapshot: appliedSnapshotSchema,
+};
+export const bankRecordSchema = z.object({
+  version: z.literal(1),
+  ...bankAmounts,
+  before: z.object(bankAmounts).nullable().optional(),
+});
+
+/** @typedef {z.infer<typeof bankRecordSchema>} BankRecord */

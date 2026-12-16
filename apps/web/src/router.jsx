@@ -274,9 +274,10 @@ const billHistoryRoute = createRoute({
   component: page(() => import("@/routes/bill-history-page.jsx"), "BillHistoryPage"),
 });
 
-// `plan` and `on` are lenses, not stored facts — which plan is on screen and
-// which date it's previewed against, in the URL so both are shareable and
-// survive a reload (same reasoning as /income's `variant`).
+// `plan`, `on` and `income` are lenses, not stored facts — which plan is on
+// screen, from which payday and on which variant's income it's previewed, in
+// the URL so all three are shareable and survive a reload (same reasoning as
+// /income's `variant`).
 const allocationRoute = createRoute({
   getParentRoute: () => appLayoutRoute,
   path: "/allocation",
@@ -284,11 +285,12 @@ const allocationRoute = createRoute({
   validateSearch: (search) => ({
     plan: typeof search.plan === "string" ? search.plan : undefined,
     on: typeof search.on === "string" ? search.on : undefined,
+    income: typeof search.income === "string" ? search.income : undefined,
   }),
   loaderDeps: ({ search }) => ({ on: search.on }),
   loader: ({ deps }) =>
     prefetch(
-      allocationPlansQueryOptions(),
+      allocationPlansQueryOptions(todayIso()),
       accountsQueryOptions(),
       incomeVariantsQueryOptions(),
       incomeResolveQueryOptions(deps.on ?? todayIso()),

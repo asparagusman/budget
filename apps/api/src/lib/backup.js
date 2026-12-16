@@ -83,9 +83,10 @@ export const BACKED_UP_TABLES = [
   people,
   accounts,
   costCategories,
+  // Before incomeVariants: a variant's own pay schedule is a foreign key.
+  paySchedules,
   incomeVariants,
   balanceSnapshots,
-  paySchedules,
   incomeLines,
   variantSchedule,
   bills,

@@ -22,13 +22,32 @@ import { InlineError, NoticeList } from "@/components/notice.jsx";
 import { PageHeader } from "@/components/page-header.jsx";
 import { ACCOUNT_TYPES, ACCOUNT_TYPE_LABELS, CADENCE_LABELS } from "@/lib/constants.js";
 import { commitImport, fetchImportPreview, importErrorMessage } from "@/lib/import-api.js";
-import { splitHref, transferRows, visibleOverwrites } from "@/lib/import-review.js";
+import {
+  destinationNeeds,
+  groupPlanRows,
+  importedRowCount,
+  isEssentialsRow,
+  isLeftoverSplitRow,
+  isPlanLine,
+  splitHref,
+  transferRows,
+  visibleOverwrites,
+} from "@/lib/import-review.js";
 import { cn } from "@/lib/utils.js";
 
 /** @import { Cents } from "@budget/engine" */
 /** @import { DestinationChoice, ImportPreview, ImportPreviewResponse, ImportResult } from "@/lib/import-api.js" */
 
 const CREATE_NEW = "__create__";
+
+// A plan line's basis in the words the allocation page uses.
+/** @type {Record<string, string>} */
+const PLAN_BASIS_WORDS = {
+  pct_of_gross: "% of pay",
+  pct_of_remaining: "% left after costs",
+  fixed_amount: "Fixed amount",
+  sweep: "Everything left",
+};
 
 /**
  * A section of the preview. Every one of them is a plain stacked list rather
@@ -135,16 +154,21 @@ function Flag({ flag }) {
  *   preview: ImportPreview,
  *   accounts: ImportPreviewResponse["accounts"],
  *   choices: Record<string, DestinationChoice>,
+ *   needs: { required: ReadonlySet<string>, optional: ReadonlySet<string> },
  *   onChange: (key: string, choice: DestinationChoice | null) => void,
  * }} props
  */
-function DestinationMapping({ preview, accounts, choices, onChange }) {
-  const unmapped = preview.destinations.filter((d) => !choices[d.key]).length;
+function DestinationMapping({ preview, accounts, choices, needs, onChange }) {
+  // A destination only cost or leftover rows use isn't listed: nothing is
+  // sent there by an import, so there is nothing to map.
+  const shown = preview.destinations.filter((d) => needs.required.has(d.key) || needs.optional.has(d.key));
+  const unmapped = shown.filter((d) => needs.required.has(d.key) && !choices[d.key]).length;
+  if (shown.length === 0) return null;
 
   return (
     <Section
       title="Transfer destinations"
-      description="The spreadsheet names these as free text. Each one needs an account before anything is imported."
+      description="The spreadsheet names these as free text. Each one marked needed must have an account before anything is imported."
       aside={
         unmapped === 0 ? (
           <span className="flex items-center gap-1 text-text-muted">
@@ -157,7 +181,7 @@ function DestinationMapping({ preview, accounts, choices, onChange }) {
       }
     >
       <ul className="flex flex-col gap-3">
-        {preview.destinations.map((destination) => {
+        {shown.map((destination) => {
           const choice = choices[destination.key];
           const value = choice && "accountId" in choice ? choice.accountId : choice ? CREATE_NEW : "";
           const creating = choice !== undefined && "create" in choice;
@@ -168,6 +192,12 @@ function DestinationMapping({ preview, accounts, choices, onChange }) {
               <div className="min-w-0">
                 <p className="truncate text-sm font-medium text-text">{destination.raw}</p>
                 <p className="truncate text-xs text-text-subtle">Used by {destination.usedBy.join(", ")}</p>
+                {needs.required.has(destination.key) ? null : (
+                  <p className="text-xs text-text-muted">
+                    Optional. It&apos;s where essentials go, so choosing an account here sets your spending account, if you
+                    haven&apos;t set one.
+                  </p>
+                )}
               </div>
               <div className="flex flex-col gap-2 sm:flex-row">
                 <Select
@@ -486,7 +516,7 @@ function ReimportChange({ change, fallback }) {
   if (field === "isEssential") return <>{to ? "Becomes essential" : "Stops being essential"}</>;
   if (field === "incomeVariant") return <>Divides {String(to)} instead of {from === null ? "an unknown variant" : String(from)}</>;
   if (field === "draft") {
-    return <>Its open draft (v{String(from)}) is replaced by the workbook&apos;s lines, losing any unapplied edits in it</>;
+    return <>Its open edits (v{String(from)}) are kept in its history, and the workbook&apos;s lines become its new changes to review</>;
   }
   return <>{fallback}</>;
 }
@@ -586,7 +616,12 @@ export function ImportPage() {
         ...data.preview.variants.flatMap((v) => v.lines.map((l) => l.key)),
         ...data.preview.bills.filter((b) => b.defaultSelected).map((b) => b.key),
         ...data.preview.variableCategories.map((c) => c.key),
-        ...data.preview.plans.flatMap((p) => p.lines.map((l) => l.key)),
+        // Cost and leftover rows are ticked only where they have an effect
+        // (the essentials row, the leftover shares); the rest do nothing.
+        ...data.preview.plans.flatMap((p) => {
+          const { planLines, essentials, leftoverSplits } = groupPlanRows(p.lines);
+          return [...planLines, ...essentials, ...leftoverSplits].map((l) => l.key);
+        }),
         ...data.preview.balances.map((b) => b.key),
       ]);
       setSelected(initial);
@@ -630,30 +665,27 @@ export function ImportPage() {
     });
   }
 
+  const destinationNeedsNow = useMemo(
+    () => (preview ? destinationNeeds(preview, selected) : { required: new Set(), optional: new Set() }),
+    [preview, selected],
+  );
+
   const unmappedCount = useMemo(() => {
     if (!preview) return 0;
-    /** @type {Set<string>} */
-    const needed = new Set();
-    for (const plan of preview.plans) {
-      for (const line of plan.lines) {
-        if (selected.has(line.key) && line.destinationKey) needed.add(line.destinationKey);
-      }
-    }
-    for (const balance of preview.balances) {
-      if (selected.has(balance.key)) needed.add(balance.destinationKey);
-    }
-    return [...needed].filter((key) => !destinations[key]).length;
-  }, [preview, selected, destinations]);
+    return [...destinationNeedsNow.required].filter((key) => !destinations[key]).length;
+  }, [preview, destinationNeedsNow, destinations]);
 
   const missingVariants = useMemo(() => {
     if (!preview) return [];
     return preview.plans.filter(
-      (plan) => plan.lines.some((line) => selected.has(line.key)) && !planVariants[plan.key],
+      (plan) => plan.lines.some((line) => isPlanLine(line) && selected.has(line.key)) && !planVariants[plan.key],
     );
   }, [preview, selected, planVariants]);
 
+  const rowCount = preview ? importedRowCount(preview, selected) : 0;
+
   const canImport =
-    preview !== null && !busy && unmappedCount === 0 && missingVariants.length === 0 && selected.size > 0;
+    preview !== null && !busy && unmappedCount === 0 && missingVariants.length === 0 && rowCount > 0;
 
   const overwriteCount = response ? visibleOverwrites(response.reimport.overwrites, selected).length : 0;
 
@@ -702,6 +734,26 @@ export function ImportPage() {
               </li>
             ))}
           </ul>
+          {result.spendingAccountSet ? (
+            <p className="text-sm text-text-muted">
+              Spending account set to {result.spendingAccountSet.name}. Essentials and what&apos;s left over are sent
+              there. Change it on{" "}
+              <Link to="/accounts" className="font-medium text-text underline underline-offset-2">
+                Accounts
+              </Link>
+              .
+            </p>
+          ) : null}
+          {result.leftoverSplitsSaved > 0 ? (
+            <p className="text-sm text-text-muted">
+              Saved {result.leftoverSplitsSaved} leftover share{result.leftoverSplitsSaved === 1 ? "" : "s"}. They show
+              on the{" "}
+              <Link to="/allocation" className="font-medium text-text underline underline-offset-2">
+                Allocation
+              </Link>{" "}
+              page under Leftover.
+            </p>
+          ) : null}
           {result.createdAccountNames.length > 0 ? (
             <p className="text-sm text-text-muted">
               New account{result.createdAccountNames.length === 1 ? "" : "s"}: {result.createdAccountNames.join(", ")}.
@@ -800,6 +852,7 @@ export function ImportPage() {
             preview={preview}
             accounts={response?.accounts ?? []}
             choices={destinations}
+            needs={destinationNeedsNow}
             onChange={(key, choice) =>
               setDestinations((current) => {
                 const next = { ...current };
@@ -934,14 +987,17 @@ export function ImportPage() {
             </div>
           </Section>
 
-          {preview.plans.map((plan) => (
+          {preview.plans.map((plan) => {
+            const rows = groupPlanRows(plan.lines);
+            const otherRows = [...rows.essentials, ...rows.leftoverSplits, ...rows.ignored];
+            return (
             <Section
               key={plan.key}
               title={`Allocation plan — ${plan.name}`}
-              description={`From the ${plan.sheet} sheet. Imported as a draft; nothing becomes active until you apply it.`}
+              description={`From the ${plan.sheet} sheet. Only the Save, Invest & Give lines are imported. Nothing is put in use until you do it on Allocation.`}
               aside={
                 <SelectAll
-                  keys={plan.lines.map((l) => l.key)}
+                  keys={rows.planLines.map((l) => l.key)}
                   selected={selected}
                   onToggle={toggleMany}
                 />
@@ -971,13 +1027,13 @@ export function ImportPage() {
               </FieldRow>
 
               <div className="flex flex-col">
-                {plan.lines.map((line) => (
+                {rows.planLines.map((line) => (
                   <SelectableRow
                     key={line.key}
                     checked={selected.has(line.key)}
                     onChange={() => toggle(line.key)}
                     primary={line.label}
-                    secondary={`Row ${line.sourceRow} · stage ${line.stage} · ${line.basis.replace(/_/g, " ")}${
+                    secondary={`Row ${line.sourceRow} · ${PLAN_BASIS_WORDS[line.basis] ?? line.basis.replace(/_/g, " ")}${
                       line.destination ? ` → ${line.destination}` : ""
                     }`}
                     trailing={
@@ -993,8 +1049,45 @@ export function ImportPage() {
                   />
                 ))}
               </div>
+
+              {otherRows.length > 0 ? (
+                <div className="flex flex-col gap-1 border-t border-border pt-3">
+                  <h3 className="text-xs font-medium tracking-wide text-text-subtle uppercase">Not imported as plan lines</h3>
+                  <p className="text-xs text-text-muted">
+                    Costs come from Fixed Costs and Variable Costs, and what&apos;s left over is worked out, so these
+                    rows aren&apos;t plan lines.
+                  </p>
+                  <div className="flex flex-col">
+                    {otherRows.map((line) => {
+                      const effect = isEssentialsRow(line)
+                        ? "Where essentials go. Sets your spending account if none is set."
+                        : isLeftoverSplitRow(line)
+                          ? "Saved as a leftover share, if you have none yet. Only the first sheet with any ticked is used."
+                          : "Not imported.";
+                      const acts = isEssentialsRow(line) || isLeftoverSplitRow(line);
+                      return acts ? (
+                        <SelectableRow
+                          key={line.key}
+                          checked={selected.has(line.key)}
+                          onChange={() => toggle(line.key)}
+                          primary={line.label}
+                          secondary={`Row ${line.sourceRow} · ${effect}${line.destination ? ` → ${line.destination}` : ""}`}
+                        />
+                      ) : (
+                        <div key={line.key} className="flex min-h-11 items-center px-2 py-2 pl-9">
+                          <span className="min-w-0">
+                            <span className="block truncate text-sm text-text-muted">{line.label}</span>
+                            <span className="block truncate text-xs text-text-subtle">Row {line.sourceRow} · {effect}</span>
+                          </span>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              ) : null}
             </Section>
-          ))}
+            );
+          })}
 
           {preview.balances.length > 0 ? (
             <Section
@@ -1051,7 +1144,7 @@ export function ImportPage() {
               </p>
             ) : null}
             <div className="flex items-center justify-between gap-3">
-              <p className="text-sm text-text-muted">{selected.size} rows selected</p>
+              <p className="text-sm text-text-muted">{rowCount} rows selected</p>
               <Button onClick={runImport} disabled={!canImport}>
                 {busy ? "Importing…" : "Import selected rows"}
               </Button>

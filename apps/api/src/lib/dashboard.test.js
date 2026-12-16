@@ -1,7 +1,7 @@
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { addDaysIso } from "@budget/engine";
+import { addDaysIso, HOUSEHOLD_LINE_IDS } from "@budget/engine";
 import {
   accounts,
   allocationLines,
@@ -100,12 +100,8 @@ describe("loadDashboard, against the endpoints that own each figure", () => {
   // pay they do not. If a later change makes the per-pay figures equal, the
   // second assertion fails and the footer can go back to being per pay.
   it("agrees with the plan on the bills contribution per month, and not per pay", async () => {
-    const line = await db.query.allocationLines.findFirst({
-      where: (l, { and: andCol, eq: eqCol }) =>
-        andCol(eqCol(l.versionId, HOUSEHOLD_IDS.activeVersion), eqCol(l.basis, "from_fixed_costs")),
-    });
     const resolved = dashboard.allocation.resolvedLines.find(
-      (/** @type {any} */ r) => r.lineId === line?.id,
+      (/** @type {any} */ r) => r.lineId === HOUSEHOLD_LINE_IDS.fixed,
     );
 
     expect(resolved.perMonthCents).toBe(dashboard.bills.contributionPerMonthCents);
@@ -248,11 +244,18 @@ describe("loadDashboard, against the endpoints that own each figure", () => {
     }
   });
 
-  it("has nothing left to set up for a complete household", () => {
-    expect(dashboard.setup.complete).toBe(true);
-    expect(dashboard.setup.steps.every((/** @type {any} */ s) => s.done)).toBe(true);
+  it("asks for a spending account right after the income-landing one, and nothing else", () => {
+    // The fixture flags no spending account, on purpose: it is the one thing a
+    // household set up before that account existed still has to do.
+    const todo = dashboard.setup.steps.filter((/** @type {any} */ s) => !s.done);
+    expect(todo.map((/** @type {any} */ s) => s.key)).toEqual(["spending_account"]);
+    expect(todo[0]).toMatchObject({ optional: false, href: "/accounts" });
+    expect(todo[0].hint).toContain("stay in the account your pay lands in");
+    expect(dashboard.setup.complete).toBe(false);
+    const keys = dashboard.setup.steps.map((/** @type {any} */ s) => s.key);
+    expect(keys.indexOf("spending_account")).toBe(keys.indexOf("income_landing_account") + 1);
     // No users exist in this fixture, so there is nobody to invite on behalf of.
-    expect(dashboard.setup.steps.some((/** @type {any} */ s) => s.key === "invite")).toBe(false);
+    expect(keys).not.toContain("invite");
     expect(dashboard.setup.importHref).toBeNull();
   });
 });
@@ -307,6 +310,7 @@ describe("loadDashboard, on a database with nothing in it", () => {
     expect(dashboard.setup.steps.map((/** @type {any} */ s) => s.key)).toEqual([
       "people",
       "income_landing_account",
+      "spending_account",
       "pay_schedule",
       "income_variant",
       "variant_schedule",
@@ -373,7 +377,7 @@ describe("loadDashboard, when the data itself is the problem", () => {
   it("shows no transfers when the overlap makes it ambiguous which plan applies", async () => {
     const dashboard = await dashboardAfter(async (db) => {
       await overlapTheSchedule(db);
-      const plan = { id: HOUSEHOLD_IDS.leavePlan, name: "Leave plan", incomeVariantId: HOUSEHOLD_IDS.leave };
+      const plan = { id: HOUSEHOLD_IDS.leavePlan, name: "Leave plan", incomeVariantId: HOUSEHOLD_IDS.leave, isInUse: true };
       await db.insert(allocationPlans).values(plan);
       await db.insert(allocationVersions).values({
         planId: plan.id,
@@ -383,13 +387,13 @@ describe("loadDashboard, when the data itself is the problem", () => {
       });
     });
 
-    // Two active plans and nothing to say which is running: zero, and a
-    // warning, rather than a guess typed into a bank.
+    // Two variants with a plan in use and nothing to say which is running:
+    // zero, and a warning, rather than a guess typed into a bank.
     expect(dashboard.allocation).toBeNull();
     const warning = dashboard.warnings.find(
       (/** @type {any} */ w) => w.code === "ambiguous_active_allocation",
     );
-    expect(warning.message).toContain("2 allocation plans are active");
+    expect(warning.message).toContain("2 variants have a plan in use");
     expect(warning.href).toBe("/allocation");
   });
 
@@ -425,26 +429,8 @@ describe("loadDashboard, when the data itself is the problem", () => {
     expect(dashboard.allocation.versionId).toBe(HOUSEHOLD_IDS.activeVersion);
     const warning = dashboard.warnings.find((/** @type {any} */ w) => w.code === "unapplied_draft");
     expect(warning.message).toContain("Usual plan");
+    expect(warning.message).toContain("haven't been applied yet");
     expect(warning.href).toBe("/allocation");
-  });
-
-  it("says so when a plan does not spend everything it is given", async () => {
-    const dashboard = await dashboardAfter(async (db) => {
-      // Removing the sweep leaves the remainder sitting in the income
-      // account with nothing claiming it.
-      await db.delete(allocationVersions).where(eq(allocationVersions.id, HOUSEHOLD_IDS.activeVersion));
-      await db.insert(allocationVersions).values({
-        id: HOUSEHOLD_IDS.activeVersion,
-        planId: HOUSEHOLD_IDS.plan,
-        version: 2,
-        status: "active",
-        activatedAt: new Date("2026-01-02T00:00:00Z"),
-      });
-    });
-
-    expect(dashboard.allocation.unallocatedPerMonthCents).toBe(dashboard.allocation.grossPerMonthCents);
-    const warning = dashboard.warnings.find((/** @type {any} */ w) => w.code === "unallocated");
-    expect(warning.message).toContain("not allocated");
   });
 
   it("keeps the setup list honest about what is only half done", async () => {
@@ -476,7 +462,7 @@ describe("loadDashboard, when the data itself is the problem", () => {
     expect(step("variant_schedule").hint).toBe("One open-ended schedule entry is enough, even with a single variant.");
 
     expect(step("allocation").done).toBe(false);
-    expect(step("allocation").hint).toContain("drafted but not applied");
+    expect(step("allocation").hint).toContain("hasn't been applied yet");
 
     expect(step("due_dates")).toMatchObject({
       done: false,
@@ -494,8 +480,31 @@ describe("loadDashboard, when the data itself is the problem", () => {
     expect(dashboard.setup.complete).toBe(false);
   });
 
+  it("has nothing left to set up once a spending account is marked", async () => {
+    const dashboard = await dashboardAfter(async (db) => {
+      await db.update(accounts).set({ isSpending: true }).where(eq(accounts.id, HOUSEHOLD_IDS.savings));
+    });
+
+    expect(dashboard.setup.complete).toBe(true);
+    expect(dashboard.setup.steps.every((/** @type {any} */ s) => s.done)).toBe(true);
+    // The warning for the same gap is gone too.
+    expect(dashboard.warnings.map((/** @type {any} */ w) => w.code)).not.toContain("no_spending_account");
+  });
+
+  it("does not count a plan nobody uses as the allocation being set up", async () => {
+    const dashboard = await dashboardAfter(async (db) => {
+      await db.update(allocationPlans).set({ isInUse: false }).where(eq(allocationPlans.id, HOUSEHOLD_IDS.plan));
+    });
+    const step = dashboard.setup.steps.find((/** @type {any} */ s) => s.key === "allocation");
+
+    expect(step.done).toBe(false);
+    expect(step.hint).toContain("none is in use yet");
+    expect(dashboard.allocation).toBeNull();
+  });
+
   it("counts an invite in flight, and never lets the invite step hold up completion", async () => {
     const dashboard = await dashboardAfter(async (db) => {
+      await db.update(accounts).set({ isSpending: true }).where(eq(accounts.id, HOUSEHOLD_IDS.savings));
       await db.update(bills).set({ dueDateConfirmed: false }).where(eq(bills.id, HOUSEHOLD_IDS.power));
       const [user] = await db.insert(users).values({ displayName: "Ada" }).returning();
       await db.insert(invites).values({

@@ -9,6 +9,7 @@ import { and, eq, isNull, ne } from "drizzle-orm";
 import { Hono } from "hono";
 import { getUserId } from "../lib/app-env.js";
 import { writeAuditLog } from "../lib/audit.js";
+import { loadPaySegments } from "../lib/income.js";
 import { isUniqueViolation } from "../lib/db-errors.js";
 import { handleValidation } from "../lib/validation.js";
 
@@ -33,6 +34,11 @@ export function createPaySchedulesRoutes({ db }) {
       });
       return c.json({ paySchedules: rows });
     })
+
+    // Which payday applies when: the primary, with a variant's own schedule
+    // for the dates it is scheduled. Screens that draw paydays (calendar, bills
+    // agenda, fixed and variable costs) read this instead of the primary alone.
+    .get("/segments", async (c) => c.json({ segments: await loadPaySegments(db) }))
 
     .post("/", zValidator("json", createPayScheduleSchema, handleValidation), async (c) => {
       const data = c.req.valid("json");
@@ -129,6 +135,27 @@ export function createPaySchedulesRoutes({ db }) {
       const current = await db.query.paySchedules.findFirst({
         where: (p, { and: andCol, eq: eqCol, isNull: isNullCol }) => andCol(eqCol(p.id, id), isNullCol(p.archivedAt)),
       });
+      // A variant on this schedule would silently fall back to the primary,
+      // moving its paydays without anyone saying so.
+      if (current) {
+        const users = await db.query.incomeVariants.findMany({
+          where: (v, { and: andCol, eq: eqCol, isNull: isNullCol }) =>
+            andCol(eqCol(v.payScheduleId, id), isNullCol(v.archivedAt)),
+          orderBy: (v, { asc }) => [asc(v.sortOrder), asc(v.name)],
+        });
+        if (users.length > 0) {
+          const names = users.map((v) => v.name).join(", ");
+          return c.json(
+            {
+              error: {
+                code: "referenced",
+                message: `${names} ${users.length === 1 ? "uses" : "use"} this pay schedule. Choose a different pay schedule for ${users.length === 1 ? "it" : "them"} first.`,
+              },
+            },
+            400,
+          );
+        }
+      }
       const [archived] = await db
         .update(paySchedules)
         .set({ archivedAt: new Date(), isPrimary: false })

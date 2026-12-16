@@ -34,7 +34,7 @@ import { mustAt, mustFind, mustGet } from "./invariant.js";
  *
  * - `stage` — 1..N, evaluated in ascending order. It is also the section the
  *   line belongs to: the sheet's "Category" column is a section heading, not
- *   a per-row field, so stages 1/2/3 ARE Bills & Essentials / Save, Invest &
+ *   a per-row field, so stages 1/2/3 ARE Costs / Save, Invest &
  *   Give / Leftover. A per-line `category` existed here briefly and was the
  *   wrong altitude — it put the sheet's own structure in a side panel and left
  *   the rows reading as an unlabelled list.
@@ -64,15 +64,15 @@ export const ALLOCATION_SECTIONS = [
     stage: 1,
     key: "needs",
     letter: "A",
-    name: "Bills & Essentials",
-    blurb: "Fixed bills and essential variable costs, taken straight from their own screens.",
+    name: "Costs",
+    blurb: "Fixed costs stay in the account your pay lands in. Essential variable costs go to the spending account. Both come from their own screens.",
   },
   {
     stage: 2,
     key: "saving",
     letter: "B",
     name: "Save, Invest & Give",
-    blurb: "Portions of income set aside — savings, investing, giving, and the emergency buffer.",
+    blurb: "What you choose to set aside: savings, investing, giving and the buffer. This is the only part a plan holds.",
   },
   {
     stage: 3,
@@ -82,7 +82,7 @@ export const ALLOCATION_SECTIONS = [
     // Wording matters here: this section is a gauge, not an instruction. The
     // operator was explicit that its splits are "less about allocating, more
     // about gauging how much is theoretically left for each at that point".
-    blurb: "What's left once needs and goals are met — and a read on what it's notionally for.",
+    blurb: "What's left after costs and the plan. It is the result, not a choice, and it goes to spending with the essentials.",
   },
 ];
 
@@ -135,6 +135,8 @@ const LEFTOVER_STAGE = mustFind(ALLOCATION_SECTIONS, (s) => s.key === "leftover"
  *   actualPct: number | null,
  *   goalPerMonthCents: Cents | null,
  *   goalPerPayCents: Cents | null,
+ *   goalGapPerMonthCents: Cents | null,
+ *   goalGapPerPayCents: Cents | null,
  *   fidelity: number | null
  * }} ResolvedLine
  *
@@ -144,6 +146,10 @@ const LEFTOVER_STAGE = mustFind(ALLOCATION_SECTIONS, (s) => s.key === "leftover"
  *   "you're at $520, your 10% goal is $860" is the sentence the operator
  *   can act on. Null when the line carries no goal — never 0, which would
  *   read as a goal of nothing.
+ * - `goalGapPerMonthCents` / `goalGapPerPayCents` — goal minus actual, so
+ *   positive means short of the goal. Fidelity says "20% under"; this says
+ *   "$86 a pay short", which is the figure that can be acted on. Null without a
+ *   goal, for the same reason the goal figures are.
  * - `fidelity` — (actualPct - goalPct) / goalPct
  */
 
@@ -152,6 +158,10 @@ const LEFTOVER_STAGE = mustFind(ALLOCATION_SECTIONS, (s) => s.key === "leftover"
  *   stage: number,
  *   goalPerMonthCents: Cents | null,
  *   goalPerPayCents: Cents | null,
+ *   goalGapPerMonthCents: Cents | null,
+ *   goalGapPerPayCents: Cents | null,
+ *   lineShortfallPerMonthCents: Cents,
+ *   lineShortfallPerPayCents: Cents,
  *   subtotalPerMonthCents: Cents,
  *   subtotalPerPayCents: Cents,
  *   subtotalPerWeekCents: Cents,
@@ -167,6 +177,11 @@ const LEFTOVER_STAGE = mustFind(ALLOCATION_SECTIONS, (s) => s.key === "leftover"
  * - subtotal/remaining carry all three cadences for the same reason
  *   `ResolvedLine` does: the screen's primary interval is the pay period, and
  *   converting in a component would put allocation arithmetic outside the engine.
+ * - `goalGap*` — the section's goal minus its subtotal; positive = short.
+ *   Null when the section has no goal.
+ * - `lineShortfall*` — the sum of the positive line gaps, 0 when none. A section
+ *   can be over its goal in total while one line is short, and the total hides
+ *   that; this is how much the short lines still need, ignoring any that are over.
  * - `goalSource` — where `goalPct` came from: `"stage"` when the operator set a
  *   goal on the section itself, `"lines"` when it is the sum of the section's
  *   own lines' goals, `null` when there is no goal either way. The UI needs the
@@ -391,6 +406,12 @@ export function computeAllocation(input) {
         goalPerMonthCents,
         goalPerPayCents:
           goalPerMonthCents === null ? null : equivalent(goalPerMonthCents, "monthly", input.payCadence),
+        goalGapPerMonthCents: goalPerMonthCents === null ? null : goalPerMonthCents - perMonthCents,
+        goalGapPerPayCents:
+          goalPerMonthCents === null
+            ? null
+            : equivalent(goalPerMonthCents, "monthly", input.payCadence) -
+              equivalent(perMonthCents, "monthly", input.payCadence),
         fidelity: fidelityOf(actualPct, line.goalPct),
       });
     }
@@ -419,13 +440,34 @@ export function computeAllocation(input) {
     const stageActualPct = pctOfGross(subtotal, gross);
     const stageGoalPerMonthCents = stageGoalPct === null ? null : pctOfCents(gross, stageGoalPct);
 
+    let lineShortfallPerMonthCents = 0;
+    let lineShortfallPerPayCents = 0;
+    for (const line of stageLines) {
+      const resolved = mustGet(resolvedByLineId, line.id, "resolved line");
+      if (resolved.goalGapPerMonthCents !== null && resolved.goalGapPerMonthCents > 0) {
+        lineShortfallPerMonthCents += resolved.goalGapPerMonthCents;
+      }
+      if (resolved.goalGapPerPayCents !== null && resolved.goalGapPerPayCents > 0) {
+        lineShortfallPerPayCents += resolved.goalGapPerPayCents;
+      }
+    }
+    const stageGoalPerPayCents =
+      stageGoalPerMonthCents === null
+        ? null
+        : equivalent(stageGoalPerMonthCents, "monthly", input.payCadence);
+
     stages.push({
       stage: stageNum,
       goalPerMonthCents: stageGoalPerMonthCents,
-      goalPerPayCents:
-        stageGoalPerMonthCents === null
+      goalPerPayCents: stageGoalPerPayCents,
+      goalGapPerMonthCents:
+        stageGoalPerMonthCents === null ? null : stageGoalPerMonthCents - subtotal,
+      goalGapPerPayCents:
+        stageGoalPerPayCents === null
           ? null
-          : equivalent(stageGoalPerMonthCents, "monthly", input.payCadence),
+          : stageGoalPerPayCents - equivalent(subtotal, "monthly", input.payCadence),
+      lineShortfallPerMonthCents,
+      lineShortfallPerPayCents,
       subtotalPerMonthCents: subtotal,
       subtotalPerPayCents: equivalent(subtotal, "monthly", input.payCadence),
       subtotalPerWeekCents: equivalent(subtotal, "monthly", "weekly"),
@@ -575,4 +617,129 @@ export function diffAllocations(active, draft) {
     const deltaPerPayCents = (toPerPayCents ?? 0) - (fromPerPayCents ?? 0);
     return { accountId, fromPerPayCents, toPerPayCents, deltaPerPayCents };
   });
+}
+
+/**
+ * The ids of the three lines the app builds itself. They are fixed strings, not
+ * row ids, because none of them is ever stored: a screen that needs to say
+ * "this is the Fixed costs row" matches on these.
+ */
+export const HOUSEHOLD_LINE_IDS = {
+  fixed: "household:fixed",
+  essentials: "household:essentials",
+  leftover: "household:leftover",
+};
+
+/**
+ * Builds the full list `computeAllocation` divides from the only part a plan
+ * stores: its middle section.
+ *
+ * A plan holds stage 2 and nothing else. Fixed costs, essentials and leftover
+ * are the same shape for every plan, so storing them per plan let them drift
+ * apart and made the plan editor show rows nobody could sensibly edit. They are
+ * built here on every compute instead — fixed costs stay in the account the
+ * pay lands in (a no-op transfer), essentials and leftover go to the spending
+ * account. With no spending account set both stay in the landing account, so
+ * nothing is ever sent somewhere the household didn't choose.
+ *
+ * Leftover is one `sweep` line of weight 1: it takes everything the middle
+ * section left, which is exactly what two stored 50/50 `pct_of_remaining`
+ * lines to the same account came to (tested in allocation-household.test.js). Its
+ * notional splits are display only — see `splitLeftover`.
+ *
+ * Middle lines that aren't stage 2, or that carry an injected basis, are
+ * dropped: those are old stage 1 and 3 rows kept as history, and an injected
+ * basis in the middle would count a cost twice.
+ *
+ * @param {{
+ *   middleLines: AllocationLine[],
+ *   incomeLandingAccountId: string,
+ *   spendingAccountId: string | null
+ * }} args
+ * @returns {AllocationLine[]}
+ */
+export function composeAllocationLines({ middleLines, incomeLandingAccountId, spendingAccountId }) {
+  const spendingOrLanding = spendingAccountId ?? incomeLandingAccountId;
+  /** @type {AllocationLine[]} */
+  const fixed = [
+    {
+      id: HOUSEHOLD_LINE_IDS.fixed,
+      stage: 1,
+      label: "Fixed costs",
+      basis: "from_fixed_costs",
+      value: null,
+      goalPct: null,
+      accountId: incomeLandingAccountId,
+    },
+    {
+      id: HOUSEHOLD_LINE_IDS.essentials,
+      stage: 1,
+      label: "Essentials",
+      basis: "from_variable_essentials",
+      value: null,
+      goalPct: null,
+      accountId: spendingOrLanding,
+    },
+  ];
+  const middle = middleLines.filter(
+    (l) => l.stage === 2 && l.basis !== "from_fixed_costs" && l.basis !== "from_variable_essentials",
+  );
+  /** @type {AllocationLine} */
+  const leftover = {
+    id: HOUSEHOLD_LINE_IDS.leftover,
+    stage: 3,
+    label: "Leftover",
+    basis: "sweep",
+    value: 1,
+    goalPct: null,
+    accountId: spendingOrLanding,
+  };
+  return [...fixed, ...middle, leftover];
+}
+
+/**
+ * The household's cost and leftover goals as the section goals
+ * `computeAllocation` takes. They are household settings rather than plan
+ * data, measured only: no transfer is ever based on them. A goal that isn't set
+ * (null) produces no row, so that section reads as having no goal instead of a
+ * goal of nothing.
+ *
+ * @param {{ costsGoalPct: number | null, leftoverGoalPct: number | null }} goals
+ * @returns {StageGoal[]}
+ */
+export function householdStageGoals({ costsGoalPct, leftoverGoalPct }) {
+  /** @type {StageGoal[]} */
+  const goals = [];
+  if (costsGoalPct !== null) goals.push({ stage: 1, goalPct: costsGoalPct });
+  if (leftoverGoalPct !== null) goals.push({ stage: 3, goalPct: leftoverGoalPct });
+  return goals;
+}
+
+/**
+ * What the leftover is notionally for — the household's own "buffer / fun /
+ * holidays" split. Display only: nothing here moves money, which is why it is
+ * not a set of lines. `divideCents` apportions the exact leftover by share, so
+ * the parts always add back to it to the cent.
+ *
+ * A leftover of zero or less splits into zeros: a negative leftover is the
+ * over-allocation warning's business, and showing each split as a negative
+ * amount would read as three separate overspends.
+ *
+ * @param {Cents} leftoverCents
+ * @param {{ label: string, share: number }[]} splits
+ * @returns {{ label: string, share: number, cents: Cents }[]}
+ */
+export function splitLeftover(leftoverCents, splits) {
+  if (leftoverCents <= 0) {
+    return splits.map((s) => ({ label: s.label, share: s.share, cents: 0 }));
+  }
+  const cents = divideCents(
+    leftoverCents,
+    splits.map((s) => s.share),
+  );
+  return splits.map((s, i) => ({
+    label: s.label,
+    share: s.share,
+    cents: mustAt(cents, i, "leftover split"),
+  }));
 }

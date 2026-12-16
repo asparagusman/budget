@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
-import { equivalent, resolveVariableBudget, toCents } from "@budget/engine";
+import { equivalent, payScheduleAt, resolveVariableBudget, toCents } from "@budget/engine";
 import {
   CalendarClockIcon,
   ChevronDownIcon,
@@ -65,7 +65,7 @@ import { useUnsavedGuard } from "@/lib/use-unsaved-guard.js";
 import { ScrollArea } from "@/components/scroll-area.jsx";
 import {
   costCategoriesQueryOptions,
-  paySchedulesQueryOptions,
+  paySegmentsQueryOptions,
   variableBudgetsQueryOptions,
   variableCostsCyclesQueryOptions,
   variableCostsSummaryQueryOptions,
@@ -822,7 +822,7 @@ function ActualsGridMobile({ cycles, gridCategories, values, cycleIndex, onCycle
 }
 
 /**
- * A stored actual whose cycle no longer lines up with the primary schedule
+ * A stored actual whose cycle no longer lines up with the pay schedule
  * — never auto-deleted (phases/07-variable-costs.md "Schema"), but the
  * operator can explicitly discard one here.
  */
@@ -863,7 +863,7 @@ function OrphanedCyclesPanel() {
   return (
     <Notice>
       <p>
-        {orphans.length} entered cycle{orphans.length === 1 ? "" : "s"} no longer line up with the primary pay schedule —
+        {orphans.length} entered cycle{orphans.length === 1 ? "" : "s"} no longer line up with the pay schedule —
         real history, kept, never auto-deleted. Delete one to realign, then re-enter it above.
       </p>
       <ul className="mt-2 flex flex-col divide-y divide-border">
@@ -932,9 +932,14 @@ export function VariableCostsPage() {
   // is still yesterday — near a payday, a different cycle.
   const summaryQuery = useQuery(variableCostsSummaryQueryOptions(today));
 
-  const payScheduleQuery = useQuery(paySchedulesQueryOptions());
+  const segmentsQuery = useQuery(paySegmentsQueryOptions());
 
-  const primary = (payScheduleQuery.data ?? []).find((s) => s.isPrimary) ?? null;
+  // The schedule in force today (named "primary" below for the props that
+  // carry it), so a change of payday shows the new cadence from that day.
+  const primary = useMemo(
+    () => (segmentsQuery.data ? payScheduleAt(segmentsQuery.data, today) : null),
+    [segmentsQuery.data, today],
+  );
 
   const cyclesQuery = useQuery({
     ...variableCostsCyclesQueryOptions(periods, today),
@@ -1374,19 +1379,19 @@ export function VariableCostsPage() {
         <SectionsSkeleton sections={[4, 3]} label="Loading budgets" />
       ) : null}
 
-      {payScheduleQuery.isLoading ? (
+      {segmentsQuery.isLoading ? (
         <PanelSkeleton height={360} label="Loading cycles" />
-      ) : payScheduleQuery.error ? (
+      ) : segmentsQuery.error ? (
         <QueryError
-          error={payScheduleQuery.error}
+          error={segmentsQuery.error}
           what="your pay schedules"
-          onRetry={() => payScheduleQuery.refetch()}
+          onRetry={() => segmentsQuery.refetch()}
         />
       ) : !primary ? (
         <EmptyState
           icon={CalendarClockIcon}
-          title="Set a primary pay schedule"
-          description="Cycle spending is entered per pay cycle, and the cycles come from the primary pay schedule. Pay schedules live on the Income page."
+          title="Set a pay schedule"
+          description="Cycle spending is entered per pay cycle, and the cycles come from your pay schedule. Pay schedules live on the Income page."
           action={
             <Button asChild>
               <Link to="/income" hash="pay-schedules">

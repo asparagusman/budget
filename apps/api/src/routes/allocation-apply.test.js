@@ -1,7 +1,8 @@
-import { bills, paySchedules } from "@budget/schema";
+import { accounts, bills, paySchedules } from "@budget/schema";
 import { eq } from "drizzle-orm";
 import { Hono } from "hono";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { readBankRecord } from "../lib/bank.js";
 import { createTestDb } from "../test/db.js";
 import { HOUSEHOLD_IDS as ID, ON, seedHousehold } from "../test/household.js";
 import { createAllocationPlansRoutes } from "./allocation-plans.js";
@@ -13,10 +14,11 @@ import { createDashboardRoutes } from "./dashboard.js";
 
 // A version stores rules (basis + value), so every figure it resolves to moves
 // when a bill does — and the bank does not. These tests follow one household
-// through the whole story: a version applied before amounts were recorded,
-// an apply that records them, a bill that moves underneath them, the
+// through the whole story: a plan in use before the bank was ever told, an
+// apply that records the amounts, a bill that moves underneath them, the
 // unchanged draft that names the standing orders to edit, and the re-apply
-// that records the new amounts. The steps share one database and run in
+// that records the new amounts. The bank record is the household's one record,
+// written when a plan takes effect. The steps share one database and run in
 // order; each `it` is the next thing the operator does.
 
 /** @type {Db} */
@@ -29,6 +31,10 @@ let app;
 beforeAll(async () => {
   ({ db, close } = await createTestDb());
   await seedHousehold(db);
+  // Essentials and the leftover go to the spending account. Shares is it here,
+  // so a bill that moves shows up in a real standing order and not only in money
+  // that stays where it landed.
+  await db.update(accounts).set({ isSpending: true }).where(eq(accounts.id, ID.unrecorded));
   app = new Hono()
     .route("/allocation-plans", createAllocationPlansRoutes({ db }))
     .route("/allocation-versions", createAllocationVersionsRoutes({ db }))
@@ -67,18 +73,11 @@ const preview = () => send("GET", `/allocation/preview?planId=${ID.plan}&on=${ON
 const transferTo = (payload, accountId) =>
   payload.transfers.find((/** @type {any} */ t) => t.accountId === accountId);
 
-/** @param {any} dash @param {string} code */
-const warning = (dash, code) => dash.warnings.find((/** @type {any} */ w) => w.code === code) ?? null;
-
-// The fixture's plan, except the leftover sweeps into Shares rather than the
-// income-landing account — so a bill that moves shows up in a real standing
-// order, not only in money that stays where it landed.
+// The fixture's plan: its middle section only. Fixed costs, essentials and the
+// leftover are built around these, and the last two go to Shares.
 const LINES = [
-  { stage: 1, label: "Bills", basis: "from_fixed_costs", value: null, accountId: ID.everyday, sortOrder: 0 },
-  { stage: 1, label: "Essentials", basis: "from_variable_essentials", value: null, accountId: ID.everyday, sortOrder: 1 },
-  { stage: 2, label: "Mojo", basis: "pct_of_gross", value: 10, accountId: ID.mojo, sortOrder: 2 },
-  { stage: 2, label: "House deposit", basis: "fixed_amount", value: 80_000, accountId: ID.savings, sortOrder: 3 },
-  { stage: 3, label: "Investing", basis: "sweep", value: 1, accountId: ID.unrecorded, sortOrder: 4 },
+  { label: "Mojo", basis: "pct_of_gross", value: 10, accountId: ID.mojo, sortOrder: 0 },
+  { label: "House deposit", basis: "fixed_amount", value: 80_000, accountId: ID.savings, sortOrder: 1 },
 ];
 
 describe("standing-transfer amounts recorded at apply", () => {
@@ -91,7 +90,7 @@ describe("standing-transfer amounts recorded at apply", () => {
     const dash = await dashboard();
     expect(dash.allocation.applied.status).toBe("not_recorded");
     expect(dash.allocation.transfers.every((/** @type {any} */ t) => t.driftPerPayCents === null)).toBe(true);
-    expect(warning(dash, "transfers_drifted")).toBeNull();
+    expect(dash.bank.changes).toEqual([]);
 
     // And /allocation's "Current" says it is a recomputation, not a record.
     const view = await preview();
@@ -102,8 +101,14 @@ describe("standing-transfer amounts recorded at apply", () => {
 
   it("records each destination's per-pay amount when a draft is applied", async () => {
     const { draft } = await send("POST", `/allocation-plans/${ID.plan}/draft`);
-    await send("PUT", `/allocation-versions/${draft.id}/lines`, { lines: LINES });
-    firstApply = (await send("POST", `/allocation-plans/${ID.plan}/draft/apply`, { on: ON })).version;
+    await send("PUT", `/allocation-versions/${draft.id}/lines`, { baseRevision: 0, lines: LINES });
+    const response = await send("POST", `/allocation-plans/${ID.plan}/draft/apply`, { on: ON });
+    firstApply = response.version;
+    // The variant is running on ON and the plan is in use, so this took effect.
+    expect(response.effect).toEqual({ running: true, startsOn: null });
+    expect(response.plan.isInUse).toBe(true);
+    const record = await readBankRecord(db);
+    expect(record).toMatchObject({ from: ON, planId: ID.plan, versionId: firstApply.id });
 
     const applied = firstApply.applied;
     expect(applied).not.toBeNull();
@@ -126,7 +131,7 @@ describe("standing-transfer amounts recorded at apply", () => {
       expect(transfer.appliedPerPayCents).toBe(transfer.perPayCents);
       expect(transfer.driftPerPayCents).toBe(0);
     }
-    expect(warning(dash, "transfers_drifted")).toBeNull();
+    expect(dash.bank.changes).toEqual([]);
   });
 
   it("shows drift, and names the standing orders, once a bill moves underneath them", async () => {
@@ -139,25 +144,12 @@ describe("standing-transfer amounts recorded at apply", () => {
     expect(shares.perPayCents).toBeLessThan(sharesAtApply);
     expect(shares.driftPerPayCents).toBe(shares.perPayCents - sharesAtApply);
 
-    const drifted = warning(dash, "transfers_drifted");
-    expect(drifted).not.toBeNull();
-    expect(drifted.href).toBe("/allocation");
-    const appliedOn = new Intl.DateTimeFormat("en-AU", {
-      day: "numeric",
-      month: "short",
-      year: "numeric",
-      timeZone: "UTC",
-    }).format(new Date(`${firstApply.applied.appliedOn}T00:00:00Z`));
-    const signed = new Intl.NumberFormat("en-AU", {
-      style: "currency",
-      currency: "AUD",
-      signDisplay: "exceptZero",
-    }).format(shares.driftPerPayCents / 100);
-    expect(drifted.message).toContain(`Usual plan plan (v${firstApply.version}) was applied on ${appliedOn}`);
-    expect(drifted.message).toContain(`Shares ${signed}`);
-    // The income-landing account moved too, but nothing at the bank sends
-    // money there — it is where the money already is.
-    expect(drifted.message).not.toContain("Everyday");
+    // The orders to edit, by name. The income-landing account moved too, but
+    // nothing at the bank sends money there: it is where the money already is.
+    expect(dash.bank.status).toBe("recorded");
+    expect(dash.bank.recordedOn).toBe(firstApply.applied.appliedOn);
+    expect(dash.bank.changes.map((/** @type {any} */ c) => c.accountName)).toContain("Shares");
+    expect(dash.bank.changes.map((/** @type {any} */ c) => c.accountName)).not.toContain("Everyday");
 
     // /allocation's Current column is what the bank holds, not today's figure.
     const view = await preview();
@@ -188,7 +180,7 @@ describe("standing-transfer amounts recorded at apply", () => {
 
     const dash = await dashboard();
     expect(dash.allocation.transfers.every((/** @type {any} */ t) => t.driftPerPayCents === 0)).toBe(true);
-    expect(warning(dash, "transfers_drifted")).toBeNull();
+    expect(dash.bank.changes).toEqual([]);
 
     // The superseded version keeps the amounts it was applied with.
     const { versions } = await send("GET", `/allocation-plans/${ID.plan}/versions`);
@@ -197,17 +189,14 @@ describe("standing-transfer amounts recorded at apply", () => {
     expect(transferTo(archived.applied, ID.unrecorded).perPayCents).toBe(sharesAtApply);
   });
 
-  it("refuses to compare across a change of pay cadence, and asks for a re-apply instead", async () => {
+  it("refuses to compare across a change of pay cadence, and gives both figures instead", async () => {
     await db.update(paySchedules).set({ cadence: "monthly" }).where(eq(paySchedules.id, ID.paySchedule));
 
     const dash = await dashboard();
     expect(dash.allocation.applied.status).toBe("cadence_changed");
     expect(dash.allocation.transfers.every((/** @type {any} */ t) => t.appliedPerPayCents === null)).toBe(true);
-    expect(warning(dash, "transfers_drifted")).toBeNull();
-    const changed = warning(dash, "applied_cadence_changed");
-    expect(changed.message).toContain("fortnightly");
-    expect(changed.message).toContain("now monthly");
-    expect(changed.href).toBe("/allocation");
+    expect(dash.bank).toMatchObject({ recordedPayCadence: "fortnightly", payCadence: "monthly" });
+    expect(dash.bank.changes.every((/** @type {any} */ c) => c.deltaPerPayCents === null)).toBe(true);
 
     const view = await preview();
     expect(view.current.source).toBe("recomputed");

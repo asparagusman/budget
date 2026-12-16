@@ -1,4 +1,5 @@
 import { integer, pgTable, text, timestamp, uuid } from "drizzle-orm/pg-core";
+import { paySchedules } from "./pay-schedules.js";
 
 // A named income scenario — "Usual", "PL Gov (High)", "PL Torch (Low)" — the
 // household is going through parental leave and its income changes in
@@ -15,5 +16,10 @@ export const incomeVariants = pgTable("income_variants", {
   name: text("name").notNull(),
   notes: text("notes"),
   sortOrder: integer("sort_order").notNull().default(0),
+  // The variant's own payday, for income that arrives on a different cycle.
+  // Null means the household's primary schedule, so nothing changes until a
+  // payday does. Deleting the schedule falls back rather than failing; the
+  // API refuses the delete while a live variant uses it.
+  payScheduleId: uuid("pay_schedule_id").references(() => paySchedules.id, { onDelete: "set null" }),
   archivedAt: timestamp("archived_at", { withTimezone: true }),
 });

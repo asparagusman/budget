@@ -6,10 +6,10 @@ import {
   draftProblems,
   draftLinesSignature,
   draftLinesToPayload,
-  draftStageGoalsToPayload,
   lineValueToText,
   serverLinesSignature,
   textToLineValue,
+  unfinishedLines,
   useAllocationDraft,
 } from "./allocation-draft.js";
 
@@ -19,19 +19,22 @@ import {
 // operator is part-way through rewriting, autosaved on a timer, undoable, and
 // reconciled against whatever the other browser wrote. Every rule below is
 // one that a wrong `lines` array turns into a wrong bank transfer.
+//
+// A plan holds its middle section only, so a line has no stage and a draft has
+// no section goals.
 
 const ACCOUNT = "acct-1";
+const PLAN = "plan-1";
 
-/** @param {{ stage: number, label: string, basis?: Basis, value?: number | null, goalPct?: number | null, sortOrder?: number }} row */
-function serverRow({ stage, label, basis = "pct_of_gross", value = 10, goalPct = null, sortOrder = 0 }) {
-  return { id: `srv-${label}`, stage, label, basis, value, goalPct, accountId: ACCOUNT, sortOrder };
+/** @param {{ label: string, basis?: Basis, value?: number | null, goalPct?: number | null, sortOrder?: number }} row */
+function serverRow({ label, basis = "pct_of_gross", value = 10, goalPct = null, sortOrder = 0 }) {
+  return { id: `srv-${label}`, label, basis, value, goalPct, accountId: ACCOUNT, sortOrder };
 }
 
 const LOADED = [
-  serverRow({ stage: 1, label: "Bills", basis: "from_fixed_costs", value: null, sortOrder: 0 }),
-  serverRow({ stage: 2, label: "Mojo", value: 10, sortOrder: 1 }),
-  serverRow({ stage: 2, label: "House", value: 7, sortOrder: 2 }),
-  serverRow({ stage: 3, label: "Spending", basis: "pct_of_remaining", value: 100, sortOrder: 3 }),
+  serverRow({ label: "Mojo", value: 10, sortOrder: 0 }),
+  serverRow({ label: "House", value: 7, sortOrder: 1 }),
+  serverRow({ label: "Buffer", basis: "pct_of_remaining", value: 20, sortOrder: 2 }),
 ];
 
 /** @param {string} label */
@@ -42,13 +45,17 @@ function idOf(label) {
 }
 
 function labels() {
-  return useAllocationDraft.getState().lines.map((l) => [l.stage, l.label]);
+  return useAllocationDraft.getState().lines.map((l) => l.label);
 }
 
 /** The signature an autosave would send for the draft as it stands. */
 function currentSignature() {
-  const { lines, stageGoals } = useAllocationDraft.getState();
-  return draftLinesSignature(lines, stageGoals);
+  return draftLinesSignature(useAllocationDraft.getState().lines);
+}
+
+/** @param {typeof LOADED} [rows] */
+function loadDraft(rows = LOADED) {
+  useAllocationDraft.getState().load(PLAN, "v1", rows, 3);
 }
 
 describe("the value input, which means a different thing per basis", () => {
@@ -72,35 +79,39 @@ describe("the value input, which means a different thing per basis", () => {
   it("keeps a half-typed number as text rather than fighting the operator", () => {
     // "7." is what the field holds between the 7 and the 5. The draft has to
     // survive that keystroke without rewriting the input.
-    const line = { id: "l", stage: 2, label: "Mojo", basis: /** @type {Basis} */ ("pct_of_gross"), valueText: "7.", goalPctText: "", accountId: ACCOUNT };
+    const line = { id: "l", label: "Mojo", basis: /** @type {Basis} */ ("pct_of_gross"), valueText: "7.", goalPctText: "", accountId: ACCOUNT };
     expect(draftLineToEngine(line).value).toBe(7);
     expect(line.valueText).toBe("7.");
+  });
+
+  it("puts every line in the middle section for the engine", () => {
+    const line = { id: "l", label: "Mojo", basis: /** @type {Basis} */ ("pct_of_gross"), valueText: "7", goalPctText: "", accountId: ACCOUNT };
+    expect(draftLineToEngine(line).stage).toBe(2);
   });
 });
 
 describe("what gets sent to the server", () => {
   it("numbers the lines by their position, so a reorder is what persists", () => {
     const payload = draftLinesToPayload([
-      { id: "a", stage: 1, label: "Bills", basis: "from_fixed_costs", valueText: "", goalPctText: "", accountId: ACCOUNT },
-      { id: "b", stage: 2, label: "Mojo", basis: "pct_of_gross", valueText: "10", goalPctText: "12", accountId: ACCOUNT },
+      { id: "a", label: "Bills", basis: "pct_of_gross", valueText: "5", goalPctText: "", accountId: ACCOUNT },
+      { id: "b", label: "Mojo", basis: "pct_of_gross", valueText: "10", goalPctText: "12", accountId: ACCOUNT },
     ]);
     expect(payload.map((l) => l.sortOrder)).toEqual([0, 1]);
     expect(payload[1]?.goalPct).toBe(12);
   });
 
-  it("gives an unnamed line a name rather than sending an empty one", () => {
-    const payload = draftLinesToPayload([
-      { id: "a", stage: 2, label: "   ", basis: "pct_of_gross", valueText: "5", goalPctText: "", accountId: ACCOUNT },
+  it("sends no stage, because the API stores every line in the middle section", () => {
+    const [line] = draftLinesToPayload([
+      { id: "a", label: "Mojo", basis: "pct_of_gross", valueText: "5", goalPctText: "", accountId: ACCOUNT },
     ]);
-    expect(payload[0]?.label).toBe("Untitled");
+    expect(line).not.toHaveProperty("stage");
   });
 
-  it("omits a section whose goal was cleared, rather than sending a goal of nothing", () => {
-    // A cleared goal is "this section has no target", which is different from
-    // "this section is aiming at 0%" — and the difference shows on screen as
-    // a fidelity bar that either exists or does not.
-    expect(draftStageGoalsToPayload({ 1: "55", 2: "", 3: "  " })).toEqual([{ stage: 1, goalPct: 55 }]);
-    expect(draftStageGoalsToPayload({ 1: "55", 2: "20", 3: "25" })).toHaveLength(3);
+  it("gives an unnamed line a name rather than sending an empty one", () => {
+    const payload = draftLinesToPayload([
+      { id: "a", label: "   ", basis: "pct_of_gross", valueText: "5", goalPctText: "", accountId: ACCOUNT },
+    ]);
+    expect(payload[0]?.label).toBe("Untitled");
   });
 });
 
@@ -114,7 +125,6 @@ describe("what can't be saved yet", () => {
   function line(patch) {
     return {
       id: "l",
-      stage: 2,
       label: "Mojo",
       basis: /** @type {Basis} */ ("pct_of_gross"),
       valueText: "10",
@@ -124,9 +134,9 @@ describe("what can't be saved yet", () => {
     };
   }
 
-  it("passes a complete line, and one whose amount is injected rather than typed", () => {
+  it("passes a complete line", () => {
     expect(draftLineProblem(line({}))).toBeNull();
-    expect(draftLineProblem(line({ basis: "from_fixed_costs", valueText: "" }))).toBeNull();
+    expect(draftLineProblem(line({ basis: "fixed_amount", valueText: "150" }))).toBeNull();
   });
 
   it("marks a line added but not yet given a value", () => {
@@ -154,41 +164,26 @@ describe("what can't be saved yet", () => {
     });
   });
 
-  it("marks the second line drawing the same injected total, not the first", () => {
-    const problems = draftProblems(
-      [
-        line({ id: "a", stage: 1, basis: "from_fixed_costs", valueText: "" }),
-        line({ id: "b", stage: 1, basis: "from_fixed_costs", valueText: "" }),
-      ],
-      {},
-    );
-    expect(problems.byLine.has("a")).toBe(false);
-    expect(problems.byLine.get("b")?.message).toMatch(/Only one line/);
-    expect(problems.count).toBe(1);
+  it("counts the lines that can't be saved", () => {
+    const problems = draftProblems([line({ id: "a" }), line({ id: "b", valueText: "" }), line({ id: "c", valueText: "x" })]);
+    expect([...problems.byLine.keys()]).toEqual(["b", "c"]);
+    expect(problems.count).toBe(2);
   });
 
-  it("marks a section goal over 100, and ignores a cleared one", () => {
-    const problems = draftProblems([line({})], { 1: "", 2: "140", 3: "25" });
-    expect([...problems.byStage.keys()]).toEqual([2]);
-    expect(problems.byLine.size).toBe(0);
+  it("names the lines that can't be saved, so a sentence can say which", () => {
+    expect(unfinishedLines([line({ id: "a" }), line({ id: "b", label: "House", valueText: "" }), line({ id: "c", label: "  ", valueText: "" })])).toEqual([
+      { id: "b", name: "House", message: "Needs a value." },
+      { id: "c", name: "A line with no name", message: "Needs a value." },
+    ]);
   });
 });
 
 describe("telling our draft apart from the one the other browser saved", () => {
   it("ignores line ids, which the server reassigns on every save", () => {
-    useAllocationDraft.getState().load("v1", LOADED);
+    loadDraft();
     // Same content, different ids: the signatures must agree, or every save
     // would look like a concurrent edit by someone else.
     expect(draftLinesSignature(useAllocationDraft.getState().lines)).toBe(serverLinesSignature(LOADED));
-  });
-
-  it("notices a section goal moved even when no line changed", () => {
-    const withGoal = serverLinesSignature(LOADED, [{ stage: 2, goalPct: 20 }]);
-    expect(withGoal).not.toBe(serverLinesSignature(LOADED));
-    useAllocationDraft.getState().load("v1", LOADED, [{ stage: 2, goalPct: 20 }]);
-    expect(draftLinesSignature(useAllocationDraft.getState().lines, useAllocationDraft.getState().stageGoals)).toBe(
-      withGoal,
-    );
   });
 
   it("does not care what order the server returned the rows in", () => {
@@ -207,18 +202,21 @@ describe("remembering what the server holds, across page visits", () => {
     useAllocationDraft.getState().reset();
   });
 
-  it("records the loaded draft's signature", () => {
-    useAllocationDraft.getState().load("v1", LOADED, [{ stage: 2, goalPct: 20 }]);
-    expect(useAllocationDraft.getState().savedSignature).toBe(
-      serverLinesSignature(LOADED, [{ stage: 2, goalPct: 20 }]),
-    );
+  it("records the loaded draft's plan, version, revision and signature", () => {
+    loadDraft();
+    const state = useAllocationDraft.getState();
+    expect(state.planId).toBe(PLAN);
+    expect(state.versionId).toBe("v1");
+    expect(state.revision).toBe(3);
+    expect(state.savedSignature).toBe(serverLinesSignature(LOADED));
   });
 
-  it("moves it forward to whatever each save sent", () => {
-    useAllocationDraft.getState().load("v1", LOADED);
-    useAllocationDraft.getState().markSaved("after-save");
+  it("moves it forward to whatever each save sent, and takes the server's new revision", () => {
+    loadDraft();
+    useAllocationDraft.getState().markSaved("after-save", undefined, 4);
     expect(useAllocationDraft.getState().savedSignature).toBe("after-save");
     expect(useAllocationDraft.getState().serverSignature).toBe("after-save");
+    expect(useAllocationDraft.getState().revision).toBe(4);
   });
 
   it("keeps what the server wrote back apart from what was sent", () => {
@@ -227,31 +225,32 @@ describe("remembering what the server holds, across page visits", () => {
     // loop); the page's "did the other session change it?" check must
     // compare against what came BACK (or our own save reloads the draft
     // over the operator's undo history).
-    useAllocationDraft.getState().load("v1", LOADED);
+    loadDraft();
     useAllocationDraft.getState().updateLine(idOf("Mojo"), { goalPctText: "12.345" });
     const sent = currentSignature();
-    useAllocationDraft.getState().markSaved(sent, "as-stored");
+    useAllocationDraft.getState().markSaved(sent, "as-stored", 4);
     expect(useAllocationDraft.getState().dirty).toBe(false);
     expect(useAllocationDraft.getState().serverSignature).toBe("as-stored");
   });
 
-  it("puts loaded lines in section-then-position order, and calls that clean", () => {
+  it("puts loaded lines in position order, and calls that clean", () => {
     // The draft's own signature reads position from the array, so a load that
     // kept the server's arbitrary row order would look edited the moment it
     // landed — and autosave a reorder nobody made.
-    useAllocationDraft.getState().load("v1", [...LOADED].reverse());
-    expect(labels()).toEqual([
-      [1, "Bills"],
-      [2, "Mojo"],
-      [2, "House"],
-      [3, "Spending"],
-    ]);
+    loadDraft([...LOADED].reverse());
+    expect(labels()).toEqual(["Mojo", "House", "Buffer"]);
     expect(useAllocationDraft.getState().dirty).toBe(false);
   });
 
+  it("keys each line by the stored row, so opening a draft from the lines on screen remounts nothing", () => {
+    loadDraft();
+    expect(idOf("Mojo")).toBe("srv-Mojo");
+  });
+
   it("forgets it on reset", () => {
-    useAllocationDraft.getState().load("v1", LOADED);
+    loadDraft();
     useAllocationDraft.getState().reset();
+    expect(useAllocationDraft.getState().planId).toBeNull();
     expect(useAllocationDraft.getState().savedSignature).toBeNull();
     expect(useAllocationDraft.getState().serverSignature).toBeNull();
   });
@@ -263,10 +262,53 @@ describe("remembering what the server holds, across page visits", () => {
   });
 });
 
+describe("opening the draft while the first change is already typed", () => {
+  beforeEach(() => {
+    useAllocationDraft.getState().reset();
+  });
+
+  it("holds the edit before the server has a draft, and counts it as unsaved", () => {
+    useAllocationDraft.getState().begin(PLAN, LOADED);
+    expect(useAllocationDraft.getState().versionId).toBeNull();
+    useAllocationDraft.getState().updateLine(idOf("Mojo"), { valueText: "12" });
+    expect(useAllocationDraft.getState().dirty).toBe(true);
+  });
+
+  it("keeps an edit typed while the draft was being opened, and sends it next", () => {
+    // The first keystroke starts POST /:id/draft; the second lands before it
+    // answers. When it does, nothing is replaced: the lines stay as typed and
+    // differ from what the new draft holds, so they are saved.
+    useAllocationDraft.getState().begin(PLAN, LOADED);
+    useAllocationDraft.getState().updateLine(idOf("Mojo"), { valueText: "12" });
+    useAllocationDraft.getState().updateLine(idOf("Mojo"), { valueText: "15" });
+    useAllocationDraft.getState().attach("v2", LOADED, 0);
+    expect(useAllocationDraft.getState().versionId).toBe("v2");
+    expect(useAllocationDraft.getState().lines.find((l) => l.label === "Mojo")?.valueText).toBe("15");
+    expect(useAllocationDraft.getState().dirty).toBe(true);
+  });
+
+  it("starts the history at the lines it was opened from, so undo goes back to them", () => {
+    useAllocationDraft.getState().begin(PLAN, LOADED);
+    expect(allocationDraftHistory.getState().pastStates).toHaveLength(0);
+  });
+
+  it("keeps our lines when the other device's copy becomes the base", () => {
+    // "Keep mine" after a 409: their revision is what the next save starts
+    // from, our lines stay, and they are unsaved until sent.
+    loadDraft();
+    useAllocationDraft.getState().updateLine(idOf("Mojo"), { valueText: "99" });
+    const theirs = [serverRow({ label: "Mojo", value: 10 }), serverRow({ label: "House", value: 8, sortOrder: 1 })];
+    useAllocationDraft.getState().rebase("v1", theirs, 7);
+    expect(useAllocationDraft.getState().revision).toBe(7);
+    expect(useAllocationDraft.getState().lines.find((l) => l.label === "Mojo")?.valueText).toBe("99");
+    expect(useAllocationDraft.getState().dirty).toBe(true);
+  });
+});
+
 describe("editing the draft", () => {
   beforeEach(() => {
     useAllocationDraft.getState().reset();
-    useAllocationDraft.getState().load("v1", LOADED);
+    loadDraft();
   });
 
   it("starts clean and dirties on the first edit", () => {
@@ -307,49 +349,24 @@ describe("editing the draft", () => {
     expect(useAllocationDraft.getState().dirty).toBe(false);
   });
 
-  it("adds a line after the last one of its own section, not at the end", () => {
-    useAllocationDraft.getState().addLine(2, ACCOUNT);
-    expect(labels()).toEqual([
-      [1, "Bills"],
-      [2, "Mojo"],
-      [2, "House"],
-      [2, ""],
-      [3, "Spending"],
-    ]);
+  it("adds a line at the end, as a percentage of pay", () => {
+    useAllocationDraft.getState().addLine(ACCOUNT);
+    expect(labels()).toEqual(["Mojo", "House", "Buffer", ""]);
+    expect(useAllocationDraft.getState().lines[3]?.basis).toBe("pct_of_gross");
   });
 
-  it("gives a new Leftover row a share of what's left, not a share of gross", () => {
-    useAllocationDraft.getState().addLine(3, ACCOUNT);
-    const added = useAllocationDraft.getState().lines.filter((l) => l.stage === 3 && l.label === "");
-    expect(added[0]?.basis).toBe("pct_of_remaining");
-    useAllocationDraft.getState().addLine(2, ACCOUNT);
-    expect(useAllocationDraft.getState().lines.find((l) => l.stage === 2 && l.label === "")?.basis).toBe(
-      "pct_of_gross",
-    );
-  });
-
-  it("moves a line only within its own section", () => {
+  it("moves a line up or down, and stops at the ends", () => {
     useAllocationDraft.getState().moveLine(idOf("House"), -1);
-    expect(labels()).toEqual([
-      [1, "Bills"],
-      [2, "House"],
-      [2, "Mojo"],
-      [3, "Spending"],
-    ]);
-    // "House" is now first in section 2. Another press up must not lift it
-    // into section 1 — crossing a boundary is an explicit choice.
+    expect(labels()).toEqual(["House", "Mojo", "Buffer"]);
     useAllocationDraft.getState().moveLine(idOf("House"), -1);
-    expect(labels()[1]).toEqual([2, "House"]);
+    expect(labels()).toEqual(["House", "Mojo", "Buffer"]);
+    useAllocationDraft.getState().moveLine(idOf("Buffer"), 1);
+    expect(labels()).toEqual(["House", "Mojo", "Buffer"]);
   });
 
-  it("moves a line into the section it was dropped on", () => {
-    useAllocationDraft.getState().moveLineBefore(idOf("Spending"), idOf("Mojo"));
-    expect(labels()).toEqual([
-      [1, "Bills"],
-      [2, "Spending"],
-      [2, "Mojo"],
-      [2, "House"],
-    ]);
+  it("moves a dragged line to just before the one it was dropped on", () => {
+    useAllocationDraft.getState().moveLineBefore(idOf("Buffer"), idOf("Mojo"));
+    expect(labels()).toEqual(["Buffer", "Mojo", "House"]);
   });
 
   it("leaves the draft alone when a drag lands on itself or on nothing", () => {
@@ -360,14 +377,9 @@ describe("editing the draft", () => {
     expect(labels()).toEqual(before);
   });
 
-  it("puts a restaged line at the end of its new section", () => {
-    useAllocationDraft.getState().setLineStage(idOf("Bills"), 2);
-    expect(labels()).toEqual([
-      [2, "Mojo"],
-      [2, "House"],
-      [2, "Bills"],
-      [3, "Spending"],
-    ]);
+  it("removes a line", () => {
+    useAllocationDraft.getState().removeLine(idOf("House"));
+    expect(labels()).toEqual(["Mojo", "Buffer"]);
   });
 });
 
@@ -389,7 +401,7 @@ describe("undo", () => {
 
   beforeEach(() => {
     useAllocationDraft.getState().reset();
-    useAllocationDraft.getState().load("v1", LOADED);
+    loadDraft();
     // Loading is itself a set, and it opened a throttle window. Step past it,
     // so the first edit each test makes counts as the start of its own burst
     // rather than as the tail of the setup.
@@ -415,6 +427,19 @@ describe("undo", () => {
 
     allocationDraftHistory.getState().undo();
     expect(useAllocationDraft.getState().lines.find((l) => l.id === mojo)?.valueText).toBe("12");
+  });
+
+  it("can undo the very first edit, made in the same moment the draft is opened", () => {
+    // The first keystroke both starts the draft and changes a line. Starting it
+    // is not an edit, and it must not use up the burst that the keystroke opens.
+    useAllocationDraft.getState().reset();
+    useAllocationDraft.getState().begin(PLAN, LOADED);
+    const mojo = idOf("Mojo");
+    const before = useAllocationDraft.getState().lines.find((l) => l.id === mojo)?.valueText;
+    useAllocationDraft.getState().updateLine(mojo, { valueText: "15" });
+    expect(allocationDraftHistory.getState().pastStates).toHaveLength(1);
+    allocationDraftHistory.getState().undo();
+    expect(useAllocationDraft.getState().lines.find((l) => l.id === mojo)?.valueText).toBe(before);
   });
 
   it("makes the draft dirty when an undo goes back past a save", () => {
@@ -443,7 +468,7 @@ describe("undo", () => {
     expect(useAllocationDraft.getState().dirty).toBe(true);
 
     allocationDraftHistory.getState().undo();
-    expect(labels()).toHaveLength(4);
+    expect(labels()).toHaveLength(3);
     expect(useAllocationDraft.getState().dirty).toBe(false);
   });
 
@@ -465,7 +490,7 @@ describe("undo", () => {
   it("forgets the previous plan's history when a new one is loaded", () => {
     useAllocationDraft.getState().updateLine(idOf("Mojo"), { valueText: "99" });
     expect(allocationDraftHistory.getState().pastStates.length).toBeGreaterThan(0);
-    useAllocationDraft.getState().load("v2", LOADED);
+    useAllocationDraft.getState().load("plan-2", "v2", LOADED, 0);
     // Otherwise undo on the new plan would paste in a different plan's lines.
     expect(allocationDraftHistory.getState().pastStates).toHaveLength(0);
   });

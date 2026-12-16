@@ -1,5 +1,11 @@
 import { houseSettingsSchema } from "@budget/schema";
-import { loadAllocationContext, resolveActiveAllocation, variantGrossPerMonthCents, linesForVersion } from "./allocation.js";
+import {
+  linesForVersion,
+  loadAllocationContext,
+  middleLineRows,
+  resolveActiveAllocation,
+  variantGrossPerMonthCents,
+} from "./allocation.js";
 import { computeContribution, projectActiveBills } from "./bills.js";
 import { balanceAsOf } from "./goals.js";
 
@@ -57,8 +63,8 @@ export function lenderLimitFieldError(data) {
  * after-tax total; bills are the allocation's fixed-cost figure with the
  * stopping categories' bills left out of the same `computeContribution`
  * call; essentials and Good Life are the variable-cost summary's two totals.
- * Lines that carry on are the chosen variant's plan's Save, Invest & Give
- * lines paid into a kept account.
+ * Lines that carry on are the Save, Invest & Give lines of the plan in use for
+ * the chosen variant, paid into a kept account.
  *
  * @param {import("@budget/schema").Db} db
  * @param {{ on: IsoDate }} options
@@ -136,8 +142,10 @@ export async function loadHouse(db, { on }) {
     stops: stopping.has(category.id),
   }));
 
-  // --- Lines that carry on: the chosen variant's plan, active version.
-  const plan = variant ? plans.find((p) => p.incomeVariantId === variant.id) ?? null : null;
+  // --- Lines that carry on: the plan in use for the chosen variant, as applied.
+  // Never "whichever plan has that variant": a variant can hold several plans to
+  // compare, and only the one in use is what its pay is divided by.
+  const plan = variant ? plans.find((p) => p.incomeVariantId === variant.id && p.isInUse) ?? null : null;
   const activeVersion = plan
     ? await db.query.allocationVersions.findFirst({
         where: (v, { and: andCol, eq: eqCol }) => andCol(eqCol(v.planId, plan.id), eqCol(v.status, "active")),
@@ -146,15 +154,16 @@ export async function loadHouse(db, { on }) {
   if (variant && !activeVersion) {
     warnings.push({
       code: "no_plan_for_variant",
-      message: `No active allocation plan divides "${variant.name}", so no giving or savings are carried into the budget after buying.`,
+      message: plan
+        ? `The plan in use for "${variant.name}" hasn't been applied yet, so no giving or savings are carried into the budget after buying.`
+        : `No plan is in use for "${variant.name}", so no giving or savings are carried into the budget after buying.`,
     });
   }
   const keep = new Set(settings.keepAccountIds);
   const lineRows = activeVersion ? await linesForVersion(db, activeVersion.id) : [];
-  // Save, Invest & Give only: Bills & Essentials are already counted above,
-  // and Leftover is what the house budget is working out.
-  const lines = lineRows
-    .filter((row) => row.stage === 2)
+  // Save, Invest & Give only, which is all a plan holds: costs are already
+  // counted above, and leftover is what the house budget is working out.
+  const lines = middleLineRows(lineRows)
     .map((row) => {
       const pct = row.basis === "pct_of_gross" ? row.value ?? 0 : null;
       return {
@@ -176,7 +185,7 @@ export async function loadHouse(db, { on }) {
   if (lines.some((l) => l.kept && l.pct === null && l.basis !== "fixed_amount")) {
     warnings.push({
       code: "unsupported_kept_line",
-      message: "A line that carries on is a sweep or share of what's left, which the house budget can't price. It's counted as $0.",
+      message: "A line that carries on is a share of what's left after costs, which the house budget can't price. It's counted as $0.",
     });
   }
 

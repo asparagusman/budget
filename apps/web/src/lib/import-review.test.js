@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { splitHref, transferRows, visibleOverwrites } from "./import-review.js";
+import { destinationNeeds, groupPlanRows, importedRowCount, splitHref, transferRows, visibleOverwrites } from "./import-review.js";
 
 describe("splitHref", () => {
   it("separates a hash from its path, and leaves a plain path alone", () => {
@@ -52,5 +52,48 @@ describe("transferRows", () => {
       // Mapped nowhere at all.
       { key: "sheet:3", name: "Cash", sheetLabels: ["Cash"], spreadsheetCents: 2_000, importedCents: null, isNoOp: false },
     ]);
+  });
+});
+
+describe("plan rows", () => {
+  const lines = [
+    { key: "a", stage: 1, basis: "from_fixed_costs", destinationKey: "d:landing" },
+    { key: "b", stage: 1, basis: "from_variable_essentials", destinationKey: "d:spend" },
+    { key: "c", stage: 2, basis: "pct_of_gross", destinationKey: "d:save" },
+    { key: "d", stage: 3, basis: "pct_of_remaining", value: 50, destinationKey: "d:spend" },
+    { key: "e", stage: 3, basis: "sweep", value: 1, destinationKey: "d:other" },
+  ];
+
+  it("sorts rows by what the import does with them", () => {
+    const g = groupPlanRows(lines);
+    expect(g.planLines.map((l) => l.key)).toEqual(["c"]);
+    expect(g.essentials.map((l) => l.key)).toEqual(["b"]);
+    expect(g.leftoverSplits.map((l) => l.key)).toEqual(["d"]);
+    expect(g.ignored.map((l) => l.key)).toEqual(["a", "e"]);
+  });
+
+  it("only requires a destination a ticked plan line or balance uses", () => {
+    const preview = { plans: [{ lines }], balances: [{ key: "bal", destinationKey: "d:bank" }] };
+    const needs = destinationNeeds(preview, new Set(["a", "b", "c", "d", "e", "bal"]));
+    expect([...needs.required].sort()).toEqual(["d:bank", "d:save"]);
+    expect([...needs.optional]).toEqual(["d:spend"]);
+  });
+
+  it("asks for nothing when only cost and leftover rows are ticked", () => {
+    const needs = destinationNeeds({ plans: [{ lines }], balances: [] }, new Set(["a", "d", "e"]));
+    expect(needs.required.size).toBe(0);
+    expect(needs.optional.size).toBe(0);
+  });
+
+  it("makes an essentials destination required once a plan line also uses it", () => {
+    const shared = [...lines, { key: "f", stage: 2, basis: "fixed_amount", destinationKey: "d:spend" }];
+    const needs = destinationNeeds({ plans: [{ lines: shared }], balances: [] }, new Set(["b", "f"]));
+    expect([...needs.required]).toEqual(["d:spend"]);
+    expect(needs.optional.size).toBe(0);
+  });
+
+  it("does not count cost or leftover rows as imported rows", () => {
+    const preview = { plans: [{ lines }] };
+    expect(importedRowCount(preview, new Set(["a", "b", "c", "d", "bill:x"]))).toBe(2);
   });
 });

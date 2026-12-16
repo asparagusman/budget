@@ -13,6 +13,7 @@ import {
   ImportSelectionError,
   importNextSteps,
   reconcileImport,
+  resolveLandingAccountId,
 } from "../lib/import/apply.js";
 import { parseImport } from "../lib/import/parse.js";
 import { handleValidation } from "../lib/validation.js";
@@ -55,22 +56,6 @@ async function toBuffer(file) {
   const buffer = Buffer.alloc(bytes.byteLength);
   buffer.set(bytes);
   return buffer;
-}
-
-/**
- * The account whose id makes a transfer a no-op. Prefers whatever the
- * operator has already flagged; falls back to the destination the spreadsheet
- * itself labels "no move required", which is the same statement in the
- * workbook's own words. Never invents one.
- *
- * @param {string | null} flagged
- * @param {import("../lib/import/parse.js").ImportPlan} plan
- * @param {Record<string, string>} accountIdByDestination
- */
-function resolveLandingAccountId(flagged, plan, accountIdByDestination) {
-  if (flagged) return flagged;
-  const noMove = plan.destinations.find((d) => /no move required/i.test(d.raw));
-  return (noMove && accountIdByDestination[noMove.key]) ?? null;
 }
 
 /**
@@ -198,12 +183,19 @@ export function createImportRoutes({ db, backups }) {
           ? await db.query.accounts.findMany({ where: (a, { inArray }) => inArray(a.id, mappedIds) })
           : [];
 
+      // The spending account as it stands after the write, which may be one the
+      // household already had or the one this import just set.
+      const spending = await db.query.accounts.findFirst({
+        where: (a, { and: andCol, eq: eqCol, isNull }) => andCol(eqCol(a.isSpending, true), isNull(a.archivedAt)),
+      });
+
       const reconciliation = reconcileImport({
         plan,
         selection,
         accountIdByDestination: applied.accountIdByDestination,
         accountNameById: Object.fromEntries(mappedAccounts.map((a) => [a.id, a.name])),
         incomeLandingAccountId,
+        spendingAccountId: spending?.id ?? null,
         householdPayCadence: context.hasPrimaryPaySchedule ? context.payCadence : null,
       });
 
@@ -220,6 +212,8 @@ export function createImportRoutes({ db, backups }) {
       return c.json({
         counts: applied.counts,
         createdAccountNames: applied.createdAccountNames,
+        spendingAccountSet: applied.spendingAccountSet,
+        leftoverSplitsSaved: applied.leftoverSplitsSaved,
         reconciliation,
         // The cadence the reconciliation's per-pay figures are stated in —
         // the workbook's own where it says, see `reconcileImport` — which is
@@ -231,6 +225,12 @@ export function createImportRoutes({ db, backups }) {
         nextSteps: importNextSteps({
           importedPlans: applied.importedPlans,
           incomeLandingAccountId: context.incomeLandingAccountId,
+          spendingAccount: {
+            id: spending?.id ?? null,
+            name: spending?.name ?? null,
+            setByImport: applied.spendingAccountSet !== null,
+          },
+          leftoverSplitsSaved: applied.leftoverSplitsSaved,
           hasPrimaryPaySchedule: context.hasPrimaryPaySchedule,
           createdAccountNames: applied.createdAccountNames,
           createdBillCount: applied.createdBillCount,

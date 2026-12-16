@@ -1,5 +1,5 @@
 import { sql } from "drizzle-orm";
-import { integer, jsonb, numeric, pgEnum, pgTable, text, timestamp, uniqueIndex, uuid } from "drizzle-orm/pg-core";
+import { boolean, integer, jsonb, numeric, pgEnum, pgTable, text, timestamp, uniqueIndex, uuid } from "drizzle-orm/pg-core";
 import { accounts } from "./accounts.js";
 import { incomeVariants } from "./income-variants.js";
 import { users } from "./users.js";
@@ -23,18 +23,32 @@ export const allocationBasis = pgEnum("allocation_basis", [
 ]);
 
 // The lineage, not a version: a plan is "the Usual allocation", and its
-// versions are its history. One plan per income variant is the expected
-// shape (the spreadsheet had four sheets for four variants) but uniqueness
-// is deliberately NOT enforced — the operator may want two alternatives for
-// one variant to compare (phases/08-allocation.md "Constraints").
-export const allocationPlans = pgTable("allocation_plans", {
-  id: uuid("id").primaryKey().defaultRandom(),
-  name: text("name").notNull(),
-  incomeVariantId: uuid("income_variant_id")
-    .notNull()
-    .references(() => incomeVariants.id),
-  archivedAt: timestamp("archived_at", { withTimezone: true }),
-});
+// versions are its history. A variant may have several plans to compare, but
+// exactly one is in use: the date picks the variant from the schedule and the
+// variant picks its plan in use (allocation-save-preview-plan.md "The model").
+export const allocationPlans = pgTable(
+  "allocation_plans",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    name: text("name").notNull(),
+    incomeVariantId: uuid("income_variant_id")
+      .notNull()
+      .references(() => incomeVariants.id),
+    // The plan this variant divides its pay by. Separate from "has an active
+    // version": applying edits to a plan must not move which plan is in use,
+    // and a new plan must never take the old one's place until it is used.
+    isInUse: boolean("is_in_use").notNull().default(false),
+    archivedAt: timestamp("archived_at", { withTimezone: true }),
+  },
+  (table) => [
+    // At most one live plan in use per variant, enforced here as well as in
+    // the API. Live plans only, for the reason accounts_income_landing_unique
+    // is: archiving must not leave a flag that blocks every other plan.
+    uniqueIndex("allocation_plans_in_use_unique")
+      .on(table.incomeVariantId)
+      .where(sql`${table.isInUse} AND ${table.archivedAt} IS NULL`),
+  ],
+);
 
 export const allocationVersions = pgTable(
   "allocation_versions",
@@ -56,6 +70,13 @@ export const allocationVersions = pgTable(
     createdBy: uuid("created_by").references(() => users.id, { onDelete: "set null" }),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
     activatedAt: timestamp("activated_at", { withTimezone: true }),
+    // Set when a draft is thrown away after it had edits, so the work can be
+    // restored from the history. A draft that never differed from the version
+    // it started on is deleted instead. Seeding a new draft skips these.
+    discardedAt: timestamp("discarded_at", { withTimezone: true }),
+    // Counts saves of this draft. A save sends the one it started from, so a
+    // second device with a stale copy is refused instead of overwriting.
+    revision: integer("revision").notNull().default(0),
     // The standing-transfer amounts as they were resolved at the moment this
     // version was applied: per destination, per pay, with the pay cadence,
     // the date they were computed for and the account names of the day. A
@@ -141,6 +162,11 @@ export const allocationLines = pgTable("allocation_lines", {
   sortOrder: integer("sort_order").notNull().default(0),
 });
 
+// HISTORY ONLY: nothing writes this table any more. The cost and leftover
+// goals are household settings (`costsGoalPct`, `leftoverGoalPct`), and
+// plans store middle lines only. Existing rows stay so the old versions still
+// say what their goals were, and the plan-model backfill reads them once.
+//
 // A goal on a whole SECTION, which the per-line `goalPct` cannot express.
 // The spreadsheet carries Goal % in two places the app previously had no room
 // for: on section A's Subtotal row (50% — "bills and essentials should be half

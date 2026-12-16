@@ -1,5 +1,6 @@
 import { settings, updateSettingsSchema } from "@budget/schema";
 import { zValidator } from "@hono/zod-validator";
+import { sql } from "drizzle-orm";
 import { Hono } from "hono";
 import { getUserId } from "../lib/app-env.js";
 import { writeAuditLog } from "../lib/audit.js";
@@ -9,13 +10,18 @@ import { handleValidation } from "../lib/validation.js";
 // 04-accounts-people.md "Settings keys introduced here"). `schema_seed_
 // version` also lives in this table but is infrastructure bookkeeping, not
 // a setting — deliberately excluded from both the whitelist and the
-// response.
+// response. So is `bankTransfers` (the bank record, written only by
+// POST /allocation/bank): leaving it out of SETTINGS_KEYS and of the PATCH
+// schema is what keeps it unreadable and unwritable here.
 const SETTINGS_KEYS = /** @type {const} */ ([
   "currency",
   "locale",
   "billsBufferCents",
   "historyLookbackDefault",
   "billsOpeningBalanceCents",
+  "costsGoalPct",
+  "leftoverGoalPct",
+  "leftoverSplits",
 ]);
 
 // Fallback only for a row seed.js hasn't written yet (a fresh database
@@ -30,7 +36,17 @@ const SETTINGS_DEFAULTS = {
   // No override — the balance curve opens from the income-landing account's
   // own latest snapshot instead.
   billsOpeningBalanceCents: null,
+  // The household goals for the two measured-only sections, and how the
+  // leftover is notionally split. Null means no goal.
+  costsGoalPct: 50,
+  leftoverGoalPct: 10,
+  leftoverSplits: [],
 };
+
+// `value` is NOT NULL jsonb. Drizzle turns a JS null into SQL NULL, which the
+// column refuses, so a cleared setting is written as the JSON value null.
+/** @param {unknown} value */
+const jsonValue = (value) => (value === null ? sql`'null'::jsonb` : value);
 
 /** @param {import("@budget/schema").Db} db */
 async function readSettings(db) {
@@ -56,10 +72,11 @@ export function createSettingsRoutes({ db }) {
       const data = c.req.valid("json");
 
       for (const [key, value] of Object.entries(data)) {
+        const stored = jsonValue(value);
         await db
           .insert(settings)
-          .values({ key, value })
-          .onConflictDoUpdate({ target: settings.key, set: { value, updatedAt: new Date() } });
+          .values({ key, value: stored })
+          .onConflictDoUpdate({ target: settings.key, set: { value: stored, updatedAt: new Date() } });
       }
 
       await writeAuditLog(db, {

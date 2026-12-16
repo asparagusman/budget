@@ -27,12 +27,13 @@ import {
   useMoneyTick,
   useTimeAxis,
 } from "@/components/chart.jsx";
-import { FidelityBadge } from "@/components/fidelity-badge.jsx";
+import { Card } from "@/components/dashboard/card.jsx";
+import { lineShortfall, sectionGoal } from "@/components/dashboard/section-words.js";
+import { TransfersToChange, hasBankChanges } from "@/components/dashboard/transfers-to-change.jsx";
 import { Money } from "@/components/money.jsx";
 import { PageHeader } from "@/components/page-header.jsx";
 import { QueryError } from "@/components/query-error.jsx";
 import { QuickBalanceSheet } from "@/components/quick-balance-sheet.jsx";
-import { UnallocatedIndicator, isBalanced } from "@/components/unallocated-indicator.jsx";
 import { api } from "@/lib/api.js";
 import { copyText } from "@/lib/copy-text.js";
 import { readApiError } from "@/lib/api-error.js";
@@ -47,11 +48,24 @@ import { dashboardQueryOptions } from "@/lib/queries.js";
 import { CARD_GRID, DashboardSkeleton } from "@/components/dashboard-skeleton.jsx";
 
 /** @import { Cadence, Cents, OverAllocation, Transfer } from "@budget/engine" */
+/** @import { BankComparison } from "@/lib/plans.js" */
+/** @import { DashUpcoming } from "@/components/dashboard/transfers-to-change.jsx" */
 
 /** @typedef {{ id: string, name: string, type: "transaction" | "savings" | "investment" | "external", isIncomeLanding: boolean, latestBalance: { amountCents: Cents, asAt: string } | null }} DashAccount */
 /** @typedef {{ stage: number, goalPerMonthCents: Cents | null, goalPerPayCents: Cents | null, subtotalPerMonthCents: Cents, subtotalPerPayCents: Cents, subtotalPerWeekCents: Cents, remainingPerMonthCents: Cents, remainingPerPayCents: Cents, remainingPerWeekCents: Cents, goalPct: number | null, goalSource: "stage" | "lines" | null, actualPct: number | null, fidelity: number | null }} DashStage */
 /** @typedef {{ lineId: string, perMonthCents: Cents, perPayCents: Cents, perWeekCents: Cents, actualPct: number | null, goalPerMonthCents: Cents | null, goalPerPayCents: Cents | null, fidelity: number | null }} DashResolvedLine */
-/** @typedef {{ key: string, label: string, perMonthCents: Cents, perPayCents: Cents | null, pctOfGross: number | null, goalPct: number | null, goalSource: "stage" | "lines" | null, fidelity: number | null, lineCount: number }} DashBreakdown */
+/**
+ * @typedef {{
+ *   key: string, label: string, perMonthCents: Cents, perPayCents: Cents | null,
+ *   pctOfGross: number | null, goalPct: number | null, goalSource: "stage" | "lines" | null, fidelity: number | null, lineCount: number,
+ *   goalPerMonthCents: Cents | null, goalPerPayCents: Cents | null,
+ *   goalGapPerMonthCents: Cents | null, goalGapPerPayCents: Cents | null,
+ *   lineShortfallPerMonthCents: Cents, lineShortfallPerPayCents: Cents | null,
+ * }} DashBreakdown
+ *
+ * Gaps are goal minus actual: positive means short of the goal.
+ */
+/** @typedef {{ label: string, share: number, perMonthCents: Cents, perPayCents: Cents | null }} DashLeftoverSplit */
 /**
  * @typedef {{
  *   on: string,
@@ -71,15 +85,17 @@ import { CARD_GRID, DashboardSkeleton } from "@/components/dashboard-skeleton.js
  *     varianceCents: Cents | null, categoriesWithHistory: number, cyclesRecorded: number,
  *   },
  *   allocation: {
- *     versionId: string, version: number, planId: string, planName: string, incomeVariantId: string,
+ *     versionId: string, version: number, planId: string, planName: string, incomeVariantId: string, variantName: string | null,
  *     grossPerMonthCents: Cents, grossPerPayCents: Cents | null,
  *     transfers: DashTransfer[], stages: DashStage[],
  *     applied: DashApplied,
  *     lines: { id: string, stage: number, label: string, accountId: string }[],
- *     resolvedLines: DashResolvedLine[], breakdown: DashBreakdown[],
+ *     resolvedLines: DashResolvedLine[], breakdown: DashBreakdown[], leftoverSplits: DashLeftoverSplit[],
  *     unallocatedPerMonthCents: Cents, goodLifeFidelityCents: Cents, nonEssentialPoolPerMonthCents: Cents,
  *     overAllocation: OverAllocation | null, hasDraft: boolean,
  *   } | null,
+ *   bank: BankComparison | null,
+ *   upcoming: DashUpcoming | null,
  *   accounts: DashAccount[],
  *   netWorth: { totalCents: Cents, series: { date: string, totalCents: Cents }[], stalestAsAt: string | null, staleDays: number | null, staleAfterDays: number, accountsWithoutBalance: number },
  *   goals: { id: string, name: string, accountName: string, progressPct: number, etaDate: string | null, aheadBehindDays: number | null, isFunded: boolean, reached: boolean, currentBalanceCents: Cents, targetCents: Cents, targetComputable: boolean }[],
@@ -109,7 +125,8 @@ import { CARD_GRID, DashboardSkeleton } from "@/components/dashboard-skeleton.js
  */
 /**
  * @typedef {{
- *   status: "recorded" | "not_recorded" | "cadence_changed",
+
+ *   status: "recorded" | "not_recorded" | "cadence_changed" | "set_ahead",
  *   appliedOn: string | null, computedOn: string | null, payCadence: Cadence | null,
  *   transfers: { accountId: string, accountName: string, perPayCents: Cents, perMonthCents: Cents, isNoOp: boolean }[] | null,
  * }} DashApplied
@@ -132,85 +149,23 @@ import { CARD_GRID, DashboardSkeleton } from "@/components/dashboard-skeleton.js
 // (phases/10-dashboard.md "Warnings strip").
 const MAX_VISIBLE_WARNINGS = 3;
 
-// A group's NAME comes from the API, because on a plan with categories it is
-// the household's own word and no map here could know it. Only these hints
-// stay: they belong to the three groups the server falls back to when no line
-// carries a category, keyed by `ALLOCATION_SECTIONS[].key`. Shown only where a
-// group carries no goal — where it does, the fidelity badge is the more useful
-// sentence.
-/** @type {Record<string, string>} */
-const BREAKDOWN_HINTS = {
-  needs: "Fixed bills and variable essentials",
-  saving: "Saving, investing, giving, buffer",
-  leftover: "What's left for day to day",
-};
-
-/**
- * Every card on this screen: one surface, one radius, one shadow, and a quiet
- * "View →" into the screen that owns the figures (phases/10-dashboard.md
- * "Layout").
- *
- * @param {{
- *   title: import("react").ReactNode,
- *   to?: string,
- *   toLabel?: string,
- *   aside?: import("react").ReactNode,
- *   className?: string,
- *   children: import("react").ReactNode,
- * }} props
- */
-function Card({ title, to, toLabel = "View", aside, className, children }) {
-  return (
-    <section
-      className={cn(
-        // `flex-1` fills the grid cell the card sits in, so two cards sharing
-        // a row end on the same line instead of leaving a ragged hole.
-        "flex flex-1 flex-col gap-4 rounded-(--radius-card) bg-surface p-4 shadow-(--shadow-card) md:p-5",
-        className,
-      )}
-    >
-      {/* Wraps rather than truncates: at 320px the aside ("8 orders", the
-          14-day total) is the wide half, and squeezing the card's own name
-          down to "Standing trans…" loses more than dropping to two lines
-          does. */}
-      <header className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
-        <h2 className="min-w-0 truncate text-sm font-semibold text-text">{title}</h2>
-        <div className="flex shrink-0 items-center gap-2">
-          {aside}
-          {to ? (
-            <Link
-              to={to}
-              data-touch-target
-              className="inline-flex items-center justify-end rounded-(--radius-control) text-xs font-medium text-text-muted transition-colors hover:text-accent-brand focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-(--accent)"
-            >
-              {toLabel} <span aria-hidden="true">→</span>
-            </Link>
-          ) : null}
-        </div>
-      </header>
-      {children}
-    </section>
-  );
-}
-
 /**
  * Which cycle is on screen, what is running, how to step between them, and the
- * three facts that answer "are we okay this cycle?": what falls due soon, what
- * is next, and whether the plan balances. The dates come from the engine's
+ * facts that answer "are we okay this cycle?": which plan is in use, what falls
+ * due soon, and what is next. The dates come from the engine's
  * `resolveCycle` via the API and every figure is the API's — this only formats
  * them (phases/10-dashboard.md "Cycle banner").
  *
  * @param {{
  *   data: DashboardData,
- *   result: import("@budget/engine").AllocationResult | null,
  *   onMove: (on: string) => void,
  *   isToday: boolean,
  *   onToday: () => void,
  * }} props
  */
-function CycleBanner({ data, result, onMove, isToday, onToday }) {
+function CycleBanner({ data, onMove, isToday, onToday }) {
   const { locale } = useSettings();
-  const { cycle, variant, bills } = data;
+  const { cycle, variant, bills, allocation } = data;
   const hasDiagnostic = variant.diagnostics.length > 0;
 
   return (
@@ -238,9 +193,7 @@ function CycleBanner({ data, result, onMove, isToday, onToday }) {
             )}
             {data.allocation?.hasDraft ? (
               <Link to="/allocation" data-touch-target className="inline-flex items-center">
-                <Badge variant="attention">
-                  unapplied draft
-                </Badge>
+                <Badge variant="attention">Changes not applied yet</Badge>
               </Link>
             ) : null}
           </p>
@@ -257,6 +210,23 @@ function CycleBanner({ data, result, onMove, isToday, onToday }) {
               <>Set a primary pay schedule and the whole screen lines up to your paydays.</>
             )}
           </p>
+          {/* Which plan divides the pay, and for which income: the question
+              the figures below always raise. */}
+          {allocation ? (
+            <p className="mt-0.5 text-xs text-text-muted">
+              Plan{" "}
+              <Link to="/allocation" className="font-medium text-text underline underline-offset-2">
+                {allocation.planName}
+              </Link>
+              . {isToday ? "In use now" : "In use on this date"}, for {allocation.variantName ?? variant.name ?? "its income"}.
+            </p>
+          ) : variant.name ? (
+            <p className="mt-0.5 text-xs text-text-muted">
+              <Link to="/allocation" className="font-medium text-text underline underline-offset-2">
+                No plan in use for {variant.name}
+              </Link>
+            </p>
+          ) : null}
         </div>
 
         <div className="-mt-1 -mr-2 flex shrink-0 items-center">
@@ -291,35 +261,14 @@ function CycleBanner({ data, result, onMove, isToday, onToday }) {
       </div>
 
       {cycle ? (
-        <dl className="grid grid-cols-2 gap-x-6 gap-y-3 border-t border-border pt-4 sm:grid-cols-3">
+        <dl className="grid grid-cols-2 gap-x-6 gap-y-3 border-t border-border pt-4">
           <div className="min-w-0">
             <dt className="text-xs text-text-muted">Bills due, next {bills.dueSoonDays} days</dt>
             <dd className="mt-0.5 text-lg font-semibold text-text tabular-nums">
               <Money value={bills.dueNext14DaysCents} />
             </dd>
           </div>
-          {result ? (
-            <div className="min-w-0">
-              <dt className="text-xs text-text-muted">Unallocated</dt>
-              <dd className="mt-0.5 text-lg font-semibold tabular-nums">
-                {isBalanced(result) ? (
-                  <span className="inline-flex items-center gap-1.5 text-text">
-                    <CheckCircle2Icon className="size-4 shrink-0 text-text-muted" aria-hidden="true" />
-                    Balanced
-                  </span>
-                ) : (
-                  <Link to="/allocation" className="inline-flex items-center gap-1.5 text-warning-strong">
-                    <AlertTriangleIcon className="size-4 shrink-0" aria-hidden="true" />
-                    <span className="underline underline-offset-2">
-                      <Money value={result.unallocatedPerMonthCents} signed />
-                      <span className="ml-1 text-xs font-medium text-text-muted">/month</span>
-                    </span>
-                  </Link>
-                )}
-              </dd>
-            </div>
-          ) : null}
-          <div className="col-span-2 min-w-0 sm:col-span-1">
+          <div className="min-w-0">
             <dt className="text-xs text-text-muted">Next bill</dt>
             <dd className="mt-0.5 flex min-w-0 items-baseline gap-2 text-sm font-medium text-text">
               {bills.nextDue ? (
@@ -387,6 +336,115 @@ function WarningsStrip({ warnings }) {
 }
 
 /**
+ * One of the three sections: what it comes to, a bar for its share of the pay,
+ * and how far it is from its goal in dollars.
+ *
+ * Under the goal is good for Costs and not for Save, Invest & Give or
+ * Leftover, so the two aren't coloured alike: amber only where the household
+ * would want to look. Nothing is ever green (green is money in).
+ *
+ * @param {{
+ *   group: DashBreakdown,
+ *   allocation: NonNullable<DashboardData["allocation"]>,
+ *   nonEssentialPerMonthCents: Cents,
+ * }} props
+ */
+function BreakdownGroup({ group, allocation, nonEssentialPerMonthCents }) {
+  const goal = sectionGoal(group);
+  const short = lineShortfall(group);
+  const isLeftover = group.key === "leftover";
+  const over = allocation.overAllocation;
+
+  return (
+    <div className="grid grid-cols-[minmax(0,1fr)_auto] content-start items-baseline gap-x-3 sm:grid-cols-1">
+      <dt className="min-w-0 text-sm font-medium text-text-muted">{group.label}</dt>
+      <dd className="text-lg font-semibold tracking-tight text-text tabular-nums sm:mt-1 sm:text-2xl">
+        <Money value={group.perPayCents ?? group.perMonthCents} tween />
+      </dd>
+      <dd className="col-span-2 sm:col-span-1">
+        <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-border sm:mt-2">
+          <div
+            className="h-full rounded-full"
+            style={{
+              width: `${Math.max(0, Math.min(100, group.pctOfGross ?? 0))}%`,
+              backgroundColor: "var(--chart-total)",
+            }}
+          />
+        </div>
+        <p className="mt-1.5 text-xs text-text-muted">
+          {group.pctOfGross !== null ? `${group.pctOfGross.toFixed(1)}% of income` : "—"}
+        </p>
+        {goal ? (
+          <p className={cn("mt-0.5 text-xs", goal.good ? "text-text-muted" : "font-medium text-warning-strong")}>
+            {goal.direction === "on" ? (
+              <>
+                On the <Money value={goal.goalCents} /> goal
+              </>
+            ) : (
+              <>
+                <Money value={goal.distanceCents} /> {goal.direction} the <Money value={goal.goalCents} /> goal
+              </>
+            )}
+          </p>
+        ) : null}
+        {/* The section total can look fine while one line is short: said
+            apart, because the total hides it. */}
+        {short !== null ? (
+          <p className="mt-0.5 text-xs text-text-muted">
+            <Money value={short} /> short across the lines under their own goals
+          </p>
+        ) : null}
+        {/* The leftover's notional split: what each share would come to.
+            Nothing is moved; it is a gauge. */}
+        {isLeftover && allocation.leftoverSplits.length > 0 ? (
+          <ul className="mt-1.5 flex flex-col gap-0.5 text-xs text-text-muted">
+            {allocation.leftoverSplits.map((split) => (
+              <li key={split.label} className="flex items-baseline justify-between gap-3">
+                <span className="min-w-0 truncate">
+                  {split.label} <span className="text-text-subtle">{split.share}%</span>
+                </span>
+                <Money value={split.perPayCents ?? split.perMonthCents} className="text-text" />
+              </li>
+            ))}
+          </ul>
+        ) : null}
+        {/* The one figure the old "good life" card carried: a month's
+            worth of what is left over, against what was aimed for.
+            Under Leftover because that is the column it answers. */}
+        {isLeftover ? (
+          <p className="mt-1.5 text-xs text-text-muted">
+            ≈ <Money value={allocation.nonEssentialPoolPerMonthCents} className="font-medium text-text" />
+            /month for non-essentials
+            {nonEssentialPerMonthCents > 0 ? (
+              <>
+                {" · target "}
+                <Money value={nonEssentialPerMonthCents} />
+              </>
+            ) : null}
+          </p>
+        ) : null}
+        {/* The leftover can only go negative when costs and saving come to
+            more than the pay. */}
+        {isLeftover && over ? (
+          <p className="mt-1.5 text-xs font-medium text-warning-strong">
+            {over.shortfallPerMonthCents > 0 ? (
+              <>
+                Costs and saving come to <Money value={over.shortfallPerMonthCents} /> a month more than your pay.
+              </>
+            ) : (
+              <>One line comes to less than nothing.</>
+            )}{" "}
+            <Link to="/allocation" className="underline underline-offset-2">
+              Fix it
+            </Link>
+          </p>
+        ) : null}
+      </dd>
+    </div>
+  );
+}
+
+/**
  * The visual anchor: income for the cycle, then where it goes. Every figure
  * and every percentage is the engine's, grouped by the API — nothing here
  * divides anything (phases/10-dashboard.md "Hero").
@@ -396,6 +454,8 @@ function WarningsStrip({ warnings }) {
 function HeroCard({ data }) {
   const { allocation, cycle, variant, variable } = data;
   const perPeriod = cycle ? CADENCE_PERIOD_NOUNS[cycle.payCadence][0] : "month";
+  // The sections' figures are per pay only when the API sent them that way.
+  const perPeriodShown = allocation?.breakdown.some((g) => g.perPayCents !== null) ? perPeriod : "month";
   const incomePerPayCents = allocation?.grossPerPayCents ?? variant.totalPerPayCents;
   const incomePerMonthCents = allocation?.grossPerMonthCents ?? variant.totalPerMonthCents;
   const planVariantMismatch =
@@ -432,7 +492,7 @@ function HeroCard({ data }) {
                 <Link to="/allocation" className="font-medium underline underline-offset-2">
                   {allocation.planName}
                 </Link>{" "}
-                plan, v{allocation.version}
+                plan
                 {incomePerMonthCents !== null ? (
                   <>
                     {" · "}
@@ -442,7 +502,7 @@ function HeroCard({ data }) {
                 ) : null}
               </>
             ) : (
-              <>No allocation plan is active, so nothing is divided yet.</>
+              <>No plan is in use, so nothing is divided yet.</>
             )}
           </p>
         </div>
@@ -450,8 +510,8 @@ function HeroCard({ data }) {
 
       {planVariantMismatch ? (
         <p className="rounded-(--radius-control) bg-warning-soft px-3 py-2 text-xs text-text">
-          The schedule resolves to <strong>{variant.name}</strong> on this date, but the active plan divides a
-          different variant. The figures below are the plan&apos;s own.
+          The schedule says <strong>{variant.name}</strong> on this date, but the plan in use is for{" "}
+          {allocation?.variantName ?? "a different income"}. The figures below are the plan&apos;s own.
         </p>
       ) : null}
 
@@ -462,68 +522,21 @@ function HeroCard({ data }) {
         // Below `sm` each group is a single line — name left, figure right —
         // over its bar. Stacked label-figure-bar-caption, three groups cost a
         // phone 330px for what is one glance.
-        <dl className="grid grid-cols-1 gap-x-6 gap-y-4 border-t border-border pt-4 sm:grid-cols-2 sm:gap-y-5 sm:pt-5 lg:grid-cols-3">
-          {allocation.breakdown.map((group) => {
-            const hint = BREAKDOWN_HINTS[group.key] ?? null;
-            return (
-              <div
+        <div className="flex flex-col gap-4 border-t border-border pt-4 sm:pt-5">
+          <p className="text-xs text-text-muted">
+            Each figure is per {perPeriodShown}, against its goal.
+          </p>
+          <dl className="grid grid-cols-1 gap-x-6 gap-y-4 sm:grid-cols-2 sm:gap-y-5 lg:grid-cols-3">
+            {allocation.breakdown.map((group) => (
+              <BreakdownGroup
                 key={group.key}
-                className="grid grid-cols-[minmax(0,1fr)_auto] content-start items-baseline gap-x-3 sm:grid-cols-1"
-              >
-                <dt className="min-w-0 text-sm font-medium text-text-muted">{group.label}</dt>
-                <dd className="text-lg font-semibold tracking-tight text-text tabular-nums sm:mt-1 sm:text-2xl">
-                  <Money value={group.perPayCents ?? group.perMonthCents} tween />
-                </dd>
-                <dd className="col-span-2 sm:col-span-1">
-                  <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-border sm:mt-2">
-                    <div
-                      className="h-full rounded-full"
-                      style={{
-                        width: `${Math.max(0, Math.min(100, group.pctOfGross ?? 0))}%`,
-                        backgroundColor: "var(--chart-total)",
-                      }}
-                    />
-                  </div>
-                  <p className="mt-1.5 flex flex-wrap items-center gap-x-1.5 gap-y-1 text-xs text-text-muted">
-                    {/* The goal, where the household set one, said as the two
-                        figures it compares: what you're doing, against what
-                        you meant to. Where there is no goal the group keeps
-                        the share and the hint it always had. */}
-                    {group.fidelity !== null && group.pctOfGross !== null && group.goalPct !== null ? (
-                      <FidelityBadge fidelity={group.fidelity} goalPct={group.goalPct} actualPct={group.pctOfGross} />
-                    ) : (
-                      <>
-                        <span>{group.pctOfGross !== null ? `${group.pctOfGross.toFixed(1)}% of income` : "—"}</span>
-                        {hint !== null ? (
-                          <span>· {hint}</span>
-                        ) : (
-                          <span>
-                            · {group.lineCount} {group.lineCount === 1 ? "line" : "lines"}
-                          </span>
-                        )}
-                      </>
-                    )}
-                  </p>
-                  {/* The one figure the old "good life" card carried: a month's
-                      worth of what is left over, against what was aimed for.
-                      Under Leftover because that is the column it answers. */}
-                  {group.key === "leftover" ? (
-                    <p className="mt-1 text-xs text-text-muted">
-                      ≈ <Money value={allocation.nonEssentialPoolPerMonthCents} className="font-medium text-text" />
-                      /month for non-essentials
-                      {variable.nonEssentialPerMonthCents > 0 ? (
-                        <>
-                          {" · target "}
-                          <Money value={variable.nonEssentialPerMonthCents} />
-                        </>
-                      ) : null}
-                    </p>
-                  ) : null}
-                </dd>
-              </div>
-            );
-          })}
-        </dl>
+                group={group}
+                allocation={allocation}
+                nonEssentialPerMonthCents={variable.nonEssentialPerMonthCents}
+              />
+            ))}
+          </dl>
+        </div>
       ) : incomePerPayCents !== null || incomePerMonthCents !== null ? (
         <p className="text-sm text-text-muted">
           Build an allocation to see how this income splits across bills, spending and everything else.
@@ -536,11 +549,13 @@ function HeroCard({ data }) {
 /**
  * The standing bank orders, exact to the cent. Not a todo list: these are
  * orders already set up at the bank, and the app's only job is to say what the
- * amounts should be (phases/README.md "The one rule").
+ * amounts should be (phases/README.md "The one rule"). What has to change at
+ * the bank is the "Transfers to change" block above; this card only repeats
+ * that a figure has moved where that block isn't on screen.
  *
- * @param {{ data: DashboardData, accounts: DashAccount[] }} props
+ * @param {{ data: DashboardData, accounts: DashAccount[], changesListedAbove: boolean }} props
  */
-function TransfersCard({ data, accounts }) {
+function TransfersCard({ data, accounts, changesListedAbove }) {
   const { allocation, cycle } = data;
   const nameOf = (/** @type {string} */ id) => accounts.find((a) => a.id === id)?.name ?? "Unknown account";
   const perPeriod = cycle ? CADENCE_PERIOD_NOUNS[cycle.payCadence][0] : "month";
@@ -559,7 +574,7 @@ function TransfersCard({ data, accounts }) {
     return (
       <Card title="Standing transfers" to="/allocation">
         <p className="text-sm text-text-muted">
-          No plan is active yet, so there are no transfer amounts to set up.
+          No plan is in use yet, so there are no transfer amounts to set up.
         </p>
       </Card>
     );
@@ -585,13 +600,16 @@ function TransfersCard({ data, accounts }) {
                 </span>
                 {transfer.isNoOp ? (
                   <span className="block text-xs text-text-subtle">no move required</span>
-                ) : transfer.driftPerPayCents !== null && transfer.driftPerPayCents !== 0 ? (
-                  // The figure above is what the plan says today; the bank
-                  // still holds what was applied. Said quietly, on the row it
-                  // is about — nothing here changes either figure.
+                ) : !changesListedAbove &&
+                  transfer.appliedPerPayCents !== null &&
+                  transfer.driftPerPayCents !== null &&
+                  transfer.driftPerPayCents !== 0 ? (
+                  // The figure on the right is what the plan says; the bank
+                  // was last told this. Left out when "Transfers to change"
+                  // is listing the same difference. Nothing here changes
+                  // either figure.
                   <span className="block text-xs text-warning-strong">
-                    differs from applied by <Money value={transfer.driftPerPayCents} signed /> — update the bank
-                    order or re-apply
+                    The bank has <Money value={transfer.appliedPerPayCents} />
                   </span>
                 ) : null}
               </span>
@@ -1078,26 +1096,6 @@ export function DashboardPage() {
     [cycle?.previousOn, cycle?.nextOn, today],
   );
 
-  // The engine's `AllocationResult` shape, rebuilt from the payload so the
-  // shared /allocation components (the unallocated indicator, the flow
-  // diagram) take exactly what they take there.
-  const result = useMemo(
-    () =>
-      data?.allocation
-        ? {
-            lines: data.allocation.resolvedLines,
-            stages: data.allocation.stages,
-            transfers: data.allocation.transfers,
-            unallocatedPerMonthCents: data.allocation.unallocatedPerMonthCents,
-            goodLifeFidelityCents: data.allocation.goodLifeFidelityCents,
-            // The engine's over-allocation flag, so the shared indicator
-            // reads the same flag here as it does on /allocation.
-            overAllocation: data.allocation.overAllocation,
-          }
-        : null,
-    [data],
-  );
-
   return (
     <>
       <PageHeader title="Overview" />
@@ -1128,7 +1126,6 @@ export function DashboardPage() {
           ) : null}
           <CycleBanner
             data={data}
-            result={result}
             onMove={moveTo}
             isToday={on === today}
             onToday={() => moveTo(today)}
@@ -1136,28 +1133,12 @@ export function DashboardPage() {
 
           <WarningsStrip warnings={data.warnings} />
 
-          {data.setup.complete ? null : <SetupPath setup={data.setup} />}
+          {/* Near the top because it is the one thing here that asks the
+              household to do something. Only when looking at today: the bank
+              record is about now. */}
+          <TransfersToChange bank={data.bank} upcoming={data.upcoming} today={today} on={on} />
 
-          {/* The full indicator only when there is something to say: a
-              balanced plan is already one word in the banner. An unbalanced
-              one is the loudest thing on the screen, so it sits above the
-              grid where it can't be scrolled past. */}
-          {result && cycle && !isBalanced(result) ? (
-            <UnallocatedIndicator
-              result={result}
-              payCadence={cycle.payCadence}
-              hasPrimaryPaySchedule
-              footer={
-                <Link
-                  to="/allocation"
-                  data-touch-target
-                  className="mt-1 inline-flex items-center self-start rounded-(--radius-control) text-xs font-medium text-text-muted underline underline-offset-2 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-(--accent)"
-                >
-                  Open allocation <span aria-hidden="true">→</span>
-                </Link>
-              }
-            />
-          ) : null}
+          {data.setup.complete ? null : <SetupPath setup={data.setup} />}
 
           {/* data-stagger fades and lifts each card ~30ms after the last,
               so the dashboard assembles instead of appearing as one slab.
@@ -1174,7 +1155,11 @@ export function DashboardPage() {
             </div>
 
             <div className="flex flex-col xl:col-start-3 xl:row-span-2 xl:row-start-1">
-              <TransfersCard data={data} accounts={data.accounts} />
+              <TransfersCard
+                data={data}
+                accounts={data.accounts}
+                changesListedAbove={on === today && hasBankChanges(data.bank)}
+              />
             </div>
 
             <div className="flex flex-col xl:col-start-1 xl:row-span-2 xl:row-start-2">

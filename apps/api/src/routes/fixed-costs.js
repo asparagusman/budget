@@ -1,9 +1,17 @@
-import { equivalent, projectPaydays, requiredOpeningBalanceCents, simulateBalance, withdrawableCents } from "@budget/engine";
+import {
+  equivalent,
+  payScheduleAt,
+  projectPaydays,
+  projectPaydaysAcross,
+  requiredOpeningBalanceCents,
+  simulateBalance,
+  withdrawableCents,
+} from "@budget/engine";
 import { balanceCurveQuerySchema, fixedCostsSummaryQuerySchema } from "@budget/schema";
 import { zValidator } from "@hono/zod-validator";
 import { Hono } from "hono";
 import { loadAllocationContext } from "../lib/allocation.js";
-import { getPrimaryPaySchedule } from "../lib/income.js";
+import { loadPaySegments, payScheduleOn } from "../lib/income.js";
 import {
   billFigures,
   computeContribution,
@@ -26,7 +34,9 @@ export function createFixedCostsRoutes({ db }) {
     // per-category breakdown, never a separately-computed total.
     .get("/summary", zValidator("query", fixedCostsSummaryQuerySchema, handleValidation), async (c) => {
       const window = c.req.valid("query");
-      const paySchedule = await getPrimaryPaySchedule(db);
+      // Per-pay figures are in the cadence of the payday in force when the
+      // window opens; the costs themselves are calculated exactly as before.
+      const paySchedule = await payScheduleOn(db, window.from);
 
       const categories = await db.query.costCategories.findMany({
         where: (cat, { and: andCol, eq: eqCol, isNull: isNullCol }) =>
@@ -86,7 +96,8 @@ export function createFixedCostsRoutes({ db }) {
       const { from, to, opening } = c.req.valid("query");
       const window = { from, to };
 
-      const paySchedule = await getPrimaryPaySchedule(db);
+      const segments = await loadPaySegments(db);
+      const paySchedule = payScheduleAt(segments, from);
       if (!paySchedule) {
         return c.json(
           { error: { code: "no_primary_schedule", message: "Set a primary pay schedule first." } },
@@ -116,7 +127,14 @@ export function createFixedCostsRoutes({ db }) {
       // eight months in, $1,107.69 a fortnight against a real $969.23, which
       // understated the opening balance the account needs by ~$2,077.
       const perPayCents = equivalent(context.fixedTotalPerMonthCents, "monthly", paySchedule.cadence);
-      const paydays = projectPaydays(paySchedule, window);
+      // Paydays are drawn across a change of payday. `simulateBalance` credits
+      // one amount on every payday, so that only holds while the cadence stays
+      // the same; if it changes inside the window the schedule in force at its
+      // start is used throughout, as before.
+      const sameCadence = segments
+        .filter((s) => (s.from === null || s.from < to) && (s.to === null || s.to > from))
+        .every((s) => s.schedule.cadence === paySchedule.cadence);
+      const paydays = sameCadence ? projectPaydaysAcross(segments, window) : projectPaydays(paySchedule, window);
       const bufferCents = await getBillsBufferCents(db);
       const points = simulateBalance(allInstances, perPayCents, paydays, openingBalanceCents);
 
