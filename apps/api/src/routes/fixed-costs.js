@@ -1,25 +1,9 @@
-import {
-  equivalent,
-  payScheduleAt,
-  projectPaydays,
-  projectPaydaysAcross,
-  requiredOpeningBalanceCents,
-  simulateBalance,
-  withdrawableCents,
-} from "@budget/engine";
 import { balanceCurveQuerySchema, fixedCostsSummaryQuerySchema } from "@budget/schema";
 import { zValidator } from "@hono/zod-validator";
 import { Hono } from "hono";
-import { loadAllocationContext } from "../lib/allocation.js";
-import { loadPaySegments, payScheduleOn } from "../lib/income.js";
-import {
-  billFigures,
-  computeContribution,
-  getBillsBufferCents,
-  projectActiveBills,
-  resolveOpeningBalance,
-  sumBillFigures,
-} from "../lib/bills.js";
+import { loadBalanceCurve } from "../lib/balance-curve.js";
+import { payScheduleOn } from "../lib/income.js";
+import { billFigures, computeContribution, projectActiveBills, sumBillFigures } from "../lib/bills.js";
 import { handleValidation } from "../lib/validation.js";
 
 /**
@@ -94,59 +78,13 @@ export function createFixedCostsRoutes({ db }) {
     // keeps that physically impossible to blur.
     .get("/balance-curve", zValidator("query", balanceCurveQuerySchema, handleValidation), async (c) => {
       const { from, to, opening } = c.req.valid("query");
-      const window = { from, to };
-
-      const segments = await loadPaySegments(db);
-      const paySchedule = payScheduleAt(segments, from);
-      if (!paySchedule) {
+      const curve = await loadBalanceCurve(db, { window: { from, to }, opening });
+      if (!curve) {
         return c.json(
           { error: { code: "no_primary_schedule", message: "Set a primary pay schedule first." } },
           400,
         );
       }
-
-      // With no `opening` in the query the curve starts from the saved
-      // figure — an override if one is set, otherwise the income-landing
-      // account's own latest balance. A supplied `opening` is an unsaved
-      // what-if: it drives the curve, but `savedOpeningBalance` still reports
-      // what the screen would fall back to, and where it came from, so no
-      // assumed figure is ever presented as fact.
-      const savedOpeningBalance = await resolveOpeningBalance(db);
-      const openingBalanceCents = opening ?? savedOpeningBalance.openingBalanceCents;
-
-      const [{ allInstances }, context] = await Promise.all([
-        projectActiveBills(db, window),
-        loadAllocationContext(db, from),
-      ]);
-      // Each payday credits what the plan actually transfers for bills: its
-      // `from_fixed_costs` line is `fixedTotalPerMonthCents`, averaged over
-      // the allocation's own four-year window, then converted to the pay
-      // cadence by `equivalent()` — the engine's `ResolvedLine.perPayCents`
-      // for that line, to the cent. Averaging this curve's own shorter window
-      // instead credited a figure nobody transfers: with a car loan ending
-      // eight months in, $1,107.69 a fortnight against a real $969.23, which
-      // understated the opening balance the account needs by ~$2,077.
-      const perPayCents = equivalent(context.fixedTotalPerMonthCents, "monthly", paySchedule.cadence);
-      // Paydays are drawn across a change of payday. `simulateBalance` credits
-      // one amount on every payday, so that only holds while the cadence stays
-      // the same; if it changes inside the window the schedule in force at its
-      // start is used throughout, as before.
-      const sameCadence = segments
-        .filter((s) => (s.from === null || s.from < to) && (s.to === null || s.to > from))
-        .every((s) => s.schedule.cadence === paySchedule.cadence);
-      const paydays = sameCadence ? projectPaydaysAcross(segments, window) : projectPaydays(paySchedule, window);
-      const bufferCents = await getBillsBufferCents(db);
-      const points = simulateBalance(allInstances, perPayCents, paydays, openingBalanceCents);
-
-      return c.json({
-        window,
-        points,
-        bufferCents,
-        withdrawableCents: withdrawableCents(points, openingBalanceCents, bufferCents),
-        contributionPerPayCents: perPayCents,
-        requiredOpeningBalanceCents: requiredOpeningBalanceCents(allInstances, perPayCents, paydays, bufferCents),
-        openingBalanceCents,
-        savedOpeningBalance,
-      });
+      return c.json(curve);
     });
 }

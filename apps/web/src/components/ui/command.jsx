@@ -56,7 +56,10 @@ function CommandDialog({
         <DialogDescription>{description}</DialogDescription>
       </DialogHeader>
       <DialogContent
-        className={cn("top-1/3 translate-y-0 overflow-hidden rounded-xl! p-0", className)}
+        // Hangs from a third of the way down, so it has two thirds of the
+        // screen to fit in; past that the list gives up height, not the input.
+        className={cn("top-1/3 max-h-[calc(100dvh*2/3-1rem)] translate-y-0 rounded-xl!", className)}
+        scrollable={false}
         showCloseButton={showCloseButton}>
         <Command
           loop={loop}

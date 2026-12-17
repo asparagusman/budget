@@ -240,6 +240,11 @@ const fixedCostsRoute = createRoute({
   getParentRoute: () => appLayoutRoute,
   path: "/costs/fixed",
   component: page(() => import("@/routes/fixed-costs-page.jsx"), "FixedCostsPage"),
+  // How the dashboard links to the balance curve: expanded, or expanded with
+  // the amount that could come out already taken out as a what-if.
+  validateSearch: (search) => ({
+    curve: search.curve === "open" || search.curve === "take-out" ? search.curve : undefined,
+  }),
   loader: () =>
     prefetch(
       costCategoriesQueryOptions("fixed"),

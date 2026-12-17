@@ -411,7 +411,7 @@ function CategoryBudgetSheet({
 
   return (
     <Sheet open={category !== null} onOpenChange={onOpenChange}>
-      <SheetContent side="bottom" scrollable className="max-h-[85vh]">
+      <SheetContent side="bottom" scrollable className="max-h-[85dvh]">
         <SheetHeader>
           <SheetTitle>{category?.name ?? "Category"}</SheetTitle>
           <SheetDescription>

@@ -1146,7 +1146,7 @@ function VariantDetailSheet(props) {
   const { variant, onOpenChange } = props;
   return (
     <Sheet open={variant !== null} onOpenChange={onOpenChange}>
-      <SheetContent side="bottom" scrollable className="max-h-[85vh]">
+      <SheetContent side="bottom" scrollable className="max-h-[85dvh]">
         <SheetHeader>
           <SheetTitle>{variant?.name}</SheetTitle>
           <SheetDescription>{variant?.notes ?? "Lines and totals for this variant."}</SheetDescription>

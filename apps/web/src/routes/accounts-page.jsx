@@ -481,7 +481,7 @@ function AccountDetailSheet({ account, accountColors, onOpenChange, onQuickUpdat
 
   return (
     <Sheet open={account !== null} onOpenChange={onOpenChange}>
-      <SheetContent side="bottom" scrollable className="max-h-[85vh]">
+      <SheetContent side="bottom" scrollable className="max-h-[85dvh]">
         <SheetHeader>
           <SheetTitle>{account?.name}</SheetTitle>
           <SheetDescription>

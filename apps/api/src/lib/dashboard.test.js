@@ -42,6 +42,8 @@ import { summarizeVariableCosts } from "./variable-costs.js";
 // could be wrong in both places at once.
 const FIXED_COST_WINDOW_DAYS = 1461;
 const NET_WORTH_DAYS = 365;
+// The balance curve's window on /costs/fixed, for the same reason.
+const CURVE_WINDOW_DAYS = 365;
 
 describe("loadDashboard, against the endpoints that own each figure", () => {
   /** @type {Db} */
@@ -106,6 +108,21 @@ describe("loadDashboard, against the endpoints that own each figure", () => {
 
     expect(resolved.perMonthCents).toBe(dashboard.bills.contributionPerMonthCents);
     expect(resolved.perPayCents).not.toBe(dashboard.bills.contributionPerPayCents);
+  });
+
+  it("says the same could come out of the bills account as the curve on /costs/fixed", async () => {
+    const curve = await get(app, `/fixed-costs/balance-curve?from=${ON}&to=${addDaysIso(ON, CURVE_WINDOW_DAYS)}`);
+
+    expect(curve.withdrawableCents).toBeGreaterThan(0);
+    expect(dashboard.takeOut).toEqual({
+      withdrawableCents: curve.withdrawableCents,
+      shortfallCents: 0,
+      bufferCents: curve.bufferCents,
+      openingBalanceCents: 455_000,
+      source: "account",
+      accountName: "Everyday",
+      asAt: ON,
+    });
   });
 
   it("reports the transfers, stages and resolved lines /allocation computes", async () => {
@@ -284,6 +301,7 @@ describe("loadDashboard, on a database with nothing in it", () => {
     expect(dashboard.allocation).toBeNull();
     expect(dashboard.goals).toEqual([]);
     expect(dashboard.accounts).toEqual([]);
+    expect(dashboard.takeOut).toBeNull();
   });
 
   it("reports an unknown net worth as unknown, not as zero over a year", () => {
@@ -358,6 +376,33 @@ describe("loadDashboard, when the data itself is the problem", () => {
       endsOn: "2026-04-01",
     });
   }
+
+  it("says how far short the bills account is when nothing can come out", async () => {
+    const payload = await dashboardAfter(async (db) => {
+      await db.insert(settings).values({ key: "billsOpeningBalanceCents", value: 10_000 });
+      await db.update(settings).set({ value: 50_000 }).where(eq(settings.key, "billsBufferCents"));
+    });
+
+    // Starting under the buffer is already short, whatever the bills do.
+    expect(payload.takeOut.withdrawableCents).toBe(0);
+    expect(payload.takeOut.shortfallCents).toBeGreaterThanOrEqual(40_000);
+    // The saved figure wins over the account's balance, and says that it did.
+    expect(payload.takeOut).toMatchObject({ openingBalanceCents: 10_000, bufferCents: 50_000, source: "override" });
+  });
+
+  it("offers nothing to take out without a recorded balance, or without bills", async () => {
+    // Either way the figure would be made up: a zero nobody entered, or a whole
+    // balance called spare because no bill has been recorded against it.
+    const noBalance = await dashboardAfter(async (db) => {
+      await db.delete(balanceSnapshots).where(eq(balanceSnapshots.accountId, HOUSEHOLD_IDS.everyday));
+    });
+    expect(noBalance.takeOut).toBeNull();
+
+    const noBills = await dashboardAfter(async (db) => {
+      await db.update(bills).set({ archivedAt: new Date() });
+    });
+    expect(noBills.takeOut).toBeNull();
+  });
 
   it("reports no income when two variants both cover the date", async () => {
     const dashboard = await dashboardAfter(overlapTheSchedule);

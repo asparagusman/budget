@@ -885,6 +885,7 @@ export function AllocationPage() {
                 inputs={inputs}
                 result={result}
                 accounts={accounts}
+                view={shownView}
                 current={current}
                 thenLabel={thenLabel}
                 totalPerPayCents={totalPerPayCents}
@@ -924,6 +925,7 @@ export function AllocationPage() {
               inputs={inputs}
               result={result}
               accounts={accounts}
+              view={shownView}
               current={current}
               thenLabel={thenLabel}
               totalPerPayCents={totalPerPayCents}

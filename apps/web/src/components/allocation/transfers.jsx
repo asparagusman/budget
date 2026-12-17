@@ -15,9 +15,9 @@ import { formatPayday } from "@/lib/plans.js";
 import { useSettings } from "@/lib/settings.jsx";
 import { useTodayIso } from "@/lib/use-today.js";
 import { cn } from "@/lib/utils.js";
-import { changedRows } from "./figures.js";
+import { changedRows, inCadencePair } from "./figures.js";
 
-/** @import { AllocationResult, Cents } from "@budget/engine" */
+/** @import { AllocationResult, Cadence, Cents } from "@budget/engine" */
 /** @import { Account, AllocationInputs, CurrentTransfers } from "./allocation-types.js" */
 /** @import { TransferRow } from "./figures.js" */
 
@@ -189,10 +189,10 @@ export function TransfersPanel({ rows, inputs, current, thenLabel, totalPerPayCe
  *
  * @param {{
  *   rows: TransferRow[], inputs: AllocationInputs, result: AllocationResult, accounts: Account[],
- *   current: CurrentTransfers | null, thenLabel: string, totalPerPayCents: Cents,
+ *   view: Cadence, current: CurrentTransfers | null, thenLabel: string, totalPerPayCents: Cents,
  * }} props
  */
-export function PreviewPanel({ rows, inputs, result, accounts, current, thenLabel, totalPerPayCents }) {
+export function PreviewPanel({ rows, inputs, result, accounts, view, current, thenLabel, totalPerPayCents }) {
   return (
     <div className="flex flex-col gap-6">
       <TransfersPanel
@@ -202,7 +202,12 @@ export function PreviewPanel({ rows, inputs, result, accounts, current, thenLabe
         thenLabel={thenLabel}
         totalPerPayCents={totalPerPayCents}
       />
-      <AccountsPie result={result} accounts={accounts} />
+      <AccountsPie
+        result={result}
+        accounts={accounts}
+        noun={CADENCE_PERIOD_NOUNS[view][0]}
+        shown={(t) => inCadencePair(t, view, inputs.payCadence)}
+      />
     </div>
   );
 }

@@ -29,6 +29,7 @@ import {
 } from "@/components/chart.jsx";
 import { Card } from "@/components/dashboard/card.jsx";
 import { lineShortfall, sectionGoal } from "@/components/dashboard/section-words.js";
+import { TakeOut } from "@/components/dashboard/take-out.jsx";
 import { TransfersToChange, hasBankChanges } from "@/components/dashboard/transfers-to-change.jsx";
 import { Money } from "@/components/money.jsx";
 import { PageHeader } from "@/components/page-header.jsx";
@@ -49,6 +50,7 @@ import { CARD_GRID, DashboardSkeleton } from "@/components/dashboard-skeleton.js
 
 /** @import { Cadence, Cents, OverAllocation, Transfer } from "@budget/engine" */
 /** @import { BankComparison } from "@/lib/plans.js" */
+/** @import { DashTakeOut } from "@/components/dashboard/take-out.jsx" */
 /** @import { DashUpcoming } from "@/components/dashboard/transfers-to-change.jsx" */
 
 /** @typedef {{ id: string, name: string, type: "transaction" | "savings" | "investment" | "external", isIncomeLanding: boolean, latestBalance: { amountCents: Cents, asAt: string } | null }} DashAccount */
@@ -78,6 +80,7 @@ import { CARD_GRID, DashboardSkeleton } from "@/components/dashboard-skeleton.js
  *     upcoming: UpcomingBill[],
  *     billCount: number, unconfirmedDueDateCount: number,
  *   },
+ *   takeOut: DashTakeOut | null,
  *   variable: {
  *     essentialPerMonthCents: Cents, essentialPerPayCents: Cents | null,
  *     nonEssentialPerMonthCents: Cents,
@@ -1137,6 +1140,8 @@ export function DashboardPage() {
               household to do something. Only when looking at today: the bank
               record is about now. */}
           <TransfersToChange bank={data.bank} upcoming={data.upcoming} today={today} on={on} />
+
+          <TakeOut takeOut={data.takeOut} staleAfterDays={data.netWorth.staleAfterDays} today={today} on={on} />
 
           {data.setup.complete ? null : <SetupPath setup={data.setup} />}
 

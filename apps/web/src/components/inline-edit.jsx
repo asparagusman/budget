@@ -216,7 +216,6 @@ export function InlineMoney({ value, onSave, label, allowNegative = false, class
           draft.current = next;
           setShownDraft(next);
         }}
-        onFocus={(e) => e.currentTarget.select()}
         onKeyDown={(e) => {
           if (e.key === "Escape") {
             e.preventDefault();

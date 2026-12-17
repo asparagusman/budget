@@ -1,4 +1,4 @@
-import { memo, useState } from "react";
+import { memo, useRef, useState } from "react";
 import { ChevronDownIcon, ChevronUpIcon, GripVerticalIcon, MoreVerticalIcon, PlusIcon, Trash2Icon } from "lucide-react";
 import { ALLOCATION_SECTIONS } from "@budget/engine";
 import { Button } from "@/components/ui/button.jsx";
@@ -48,6 +48,10 @@ const ROW_GRID = [
   // Name · Basis · Value · Goal · Destination · amount · menu.
   "@min-[40rem]:grid-cols-[minmax(0,1fr)_9rem_5.5rem_4.5rem_7.5rem_5.5rem_1.75rem]",
 ].join(" ");
+
+// What a dragged line is labelled with, so a row reacts to another line and to
+// nothing else: text dragged out of a field is not a line being moved.
+const LINE_DRAG_TYPE = "application/x-budget-line";
 
 /**
  * @param {{ line: DraftLine, invalid: boolean, onChange: (patch: Partial<DraftLine>) => void }} props
@@ -148,11 +152,13 @@ function GoalStatus({ resolved, goalPctText, view, payCadence }) {
  * }} MiddleLineRowProps
  */
 
-
 /**
- * One editable line, as one row. Drag to reorder, or use the row menu — the
- * same moves without a pointer, since a drag handle alone is not keyboard
- * reachable.
+ * One editable line, as one row. Drag it by the grip to reorder, or use the
+ * row menu — the same moves without a pointer, since a drag handle alone is
+ * not keyboard reachable.
+ *
+ * Only the grip is draggable, never the row. A draggable row takes every press
+ * and drag inside it, so highlighting the digits in a field moved the line.
  *
  * `problem` is why the line can't be saved yet ("Needs a value."), shown under
  * the row it belongs to. While any line has one the draft is not autosaved —
@@ -174,6 +180,7 @@ const MiddleLineRow = memo(function MiddleLineRow(/** @type {MiddleLineRowProps}
   onDrop,
   onDragEnd,
 }) {
+  const rowRef = useRef(/** @type {HTMLDivElement | null} */ (null));
   const [typing, setTyping] = useState(false);
   const goalNumeric = useNumericText({
     value: line.goalPctText,
@@ -194,17 +201,17 @@ const MiddleLineRow = memo(function MiddleLineRow(/** @type {MiddleLineRowProps}
 
   return (
     <div
-      draggable
-      onDragStart={() => onDragStart(line.id)}
+      ref={rowRef}
       onDragOver={(e) => {
+        if (!e.dataTransfer.types.includes(LINE_DRAG_TYPE)) return;
         e.preventDefault();
         onDragOver(line.id);
       }}
       onDrop={(e) => {
+        if (!e.dataTransfer.types.includes(LINE_DRAG_TYPE)) return;
         e.preventDefault();
         onDrop(line.id);
       }}
-      onDragEnd={onDragEnd}
       // Focus-within, tracked in state rather than read from CSS, because it
       // gates the tween: this row's own figure must not count up to each
       // keystroke while the operator is typing the percentage that drives it.
@@ -220,10 +227,26 @@ const MiddleLineRow = memo(function MiddleLineRow(/** @type {MiddleLineRowProps}
       )}
     >
       <div className="flex min-w-0 items-center gap-1">
-        <GripVerticalIcon
-          className="hidden size-4 shrink-0 cursor-grab text-text-subtle opacity-0 group-hover:opacity-100 @min-[40rem]:block"
+        {/* Padded out over the gaps either side: the icon alone is a 16px
+            target, and this is the only place a drag can start. */}
+        <span
+          draggable
+          onDragStart={(e) => {
+            e.dataTransfer.setData(LINE_DRAG_TYPE, line.id);
+            // The whole line follows the pointer, not just the grip.
+            const row = rowRef.current;
+            if (row) {
+              const box = row.getBoundingClientRect();
+              e.dataTransfer.setDragImage(row, e.clientX - box.left, e.clientY - box.top);
+            }
+            onDragStart(line.id);
+          }}
+          onDragEnd={onDragEnd}
+          className="-mx-1 hidden h-8 shrink-0 cursor-grab items-center px-1 text-text-subtle opacity-0 group-hover:opacity-100 @min-[40rem]:flex"
           aria-hidden="true"
-        />
+        >
+          <GripVerticalIcon className="size-4" />
+        </span>
         <Input
           aria-label="Name"
           aria-invalid={problem?.field === "label" || undefined}

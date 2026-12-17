@@ -487,7 +487,7 @@ function ScenarioSheet({ open, onOpenChange, payload, editingId, from, submittin
 
   return (
     <Sheet open={open} onOpenChange={onOpenChange}>
-      <SheetContent side="bottom" scrollable className="max-h-[92vh]">
+      <SheetContent side="bottom" scrollable className="max-h-[92dvh]">
         <div className="mx-auto w-full max-w-5xl">
           <SheetHeader>
             <SheetTitle>{editingId ? "Edit scenario" : "Add scenario"}</SheetTitle>
@@ -715,7 +715,7 @@ function SettingsSheet({ open, onOpenChange, payload, submitting, onSubmit }) {
 
   return (
     <Sheet open={open} onOpenChange={onOpenChange}>
-      <SheetContent side="bottom" scrollable className="max-h-[92vh]">
+      <SheetContent side="bottom" scrollable className="max-h-[92dvh]">
         <div className="mx-auto w-full max-w-3xl">
           <SheetHeader>
             <SheetTitle>Your budget after buying</SheetTitle>

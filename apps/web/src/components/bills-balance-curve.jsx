@@ -1,5 +1,5 @@
-import { useMemo, useState } from "react";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { useIsFetching, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ChevronDownIcon, ChevronRightIcon } from "lucide-react";
 import { toast } from "sonner";
 import { Area, CartesianGrid, ComposedChart, ReferenceLine, XAxis, YAxis } from "recharts";
@@ -21,6 +21,7 @@ import { FieldRow } from "@/components/field-row.jsx";
 import { MoneyInput } from "@/components/money-input.jsx";
 import { Money } from "@/components/money.jsx";
 import { InlineError } from "@/components/notice.jsx";
+import { TakeOutSentence } from "@/components/take-out-sentence.jsx";
 import { api } from "@/lib/api.js";
 import { readApiError } from "@/lib/api-error.js";
 import { formatIsoDate } from "@/lib/dates.js";
@@ -68,14 +69,19 @@ function balanceCurveRows(points, locale) {
  * dip", and four years of fortnightly events is a wall of ink no operator can
  * read a date off.
  *
- * @param {{ window: { from: string, to: string } }} props
+ * `arriveAt` is how the dashboard's link lands here: "open" starts expanded and
+ * scrolls to the curve, and "take-out" also previews taking out what the
+ * dashboard said could come out. Read once, when the page opens.
+ *
+ * @param {{ window: { from: string, to: string }, arriveAt?: "open" | "take-out" }} props
  */
-export function BillsBalanceCurve({ window }) {
+export function BillsBalanceCurve({ window, arriveAt }) {
   const { currency, locale } = useSettings();
   const moneyTick = useMoneyTick();
   const motion = useChartMotion();
   const queryClient = useQueryClient();
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useState(arriveAt !== undefined);
+  const [previewPending, setPreviewPending] = useState(arriveAt === "take-out");
   // `null` means "whatever the server resolved" — the saved override, or the
   // bills account's own latest balance. A string is an unsaved what-if the
   // operator has typed, and `null` is the field cleared with nothing typed
@@ -95,7 +101,7 @@ export function BillsBalanceCurve({ window }) {
         },
       });
       if (!res.ok) throw new Error(await readApiError(res));
-      return /** @type {{ points: { date: string, balanceCents: Cents, event: "payday" | "bill" }[], requiredOpeningBalanceCents: Cents, bufferCents: Cents, withdrawableCents: Cents, openingBalanceCents: Cents, savedOpeningBalance: SavedOpeningBalance }} */ (
+      return /** @type {{ points: { date: string, balanceCents: Cents, event: "payday" | "bill" }[], requiredOpeningBalanceCents: Cents, bufferCents: Cents, withdrawableCents: Cents, shortfallCents: Cents, openingBalanceCents: Cents, savedOpeningBalance: SavedOpeningBalance }} */ (
         await res.json()
       );
     },
@@ -141,14 +147,33 @@ export function BillsBalanceCurve({ window }) {
   // from the figure in the box, so this is "from here", and previewing it
   // just types the reduced balance in as a what-if — nothing is saved.
   const withdrawable = curveQuery.data?.withdrawableCents ?? 0;
-  const shortfall = curveQuery.data ? Math.max(0, curveQuery.data.requiredOpeningBalanceCents - curveQuery.data.openingBalanceCents) : 0;
   const bufferCents = curveQuery.data?.bufferCents ?? 0;
+
+  // The dashboard's "Preview taking it out", pressed for the operator once the
+  // saved figure is in. Not from a cached answer still being refetched: the
+  // amount has to be the one that is true now.
+  if (previewPending && curveQuery.isSuccess && !curveQuery.isFetching) {
+    setPreviewPending(false);
+    if (withdrawable > 0) setWhatIfCents(curveQuery.data.openingBalanceCents - withdrawable);
+  }
+
+  // Arriving from that link should land on the curve, which is the last thing
+  // on a page that grows as it loads. So scroll once everything above it has
+  // arrived, not before.
+  const cardRef = useRef(/** @type {HTMLDivElement | null} */ (null));
+  const scrollPending = useRef(arriveAt !== undefined);
+  const settled = useIsFetching() === 0 && curveQuery.isFetched && !previewPending;
+  useEffect(() => {
+    if (!settled || !scrollPending.current) return;
+    scrollPending.current = false;
+    cardRef.current?.scrollIntoView({ block: "start" });
+  }, [settled]);
 
   const curveRows = useMemo(() => balanceCurveRows(points, locale), [points, locale]);
   const timeAxis = useTimeAxis(curveRows[0]?.t ?? 0, curveRows[curveRows.length - 1]?.t ?? 0);
 
   return (
-    <div className="rounded-(--radius-card) bg-surface shadow-(--shadow-card)">
+    <div ref={cardRef} className="scroll-mt-20 rounded-(--radius-card) bg-surface shadow-(--shadow-card)">
       <button type="button" className="flex w-full items-center justify-between gap-2 p-5 text-left" onClick={() => setOpen((o) => !o)}>
         <div>
           <h3 className="font-semibold text-text">Balance curve</h3>
@@ -197,30 +222,20 @@ export function BillsBalanceCurve({ window }) {
           </p>
           {curveQuery.data ? (
             <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 rounded-(--radius-control) bg-surface-muted px-4 py-3">
+              <TakeOutSentence
+                withdrawableCents={withdrawable}
+                shortfallCents={curveQuery.data.shortfallCents}
+                bufferCents={bufferCents}
+              />
               {withdrawable > 0 ? (
-                <>
-                  <p className="text-sm text-text-muted">
-                    You could take out <Money value={withdrawable} className="text-base font-semibold text-text" /> now and the account would still
-                    stay above its <Money value={bufferCents} className="font-medium text-text" /> buffer for the next twelve months.
-                  </p>
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    onClick={() => setWhatIfCents(curveQuery.data.openingBalanceCents - withdrawable)}
-                  >
-                    Preview taking it out
-                  </Button>
-                </>
-              ) : shortfall > 0 ? (
-                <p className="text-sm text-text-muted">
-                  Nothing to take out — this account is <Money value={shortfall} className="font-medium text-text" /> short of staying above its{" "}
-                  <Money value={bufferCents} className="font-medium text-text" /> buffer.
-                </p>
-              ) : (
-                <p className="text-sm text-text-muted">
-                  No more to take out — the lowest point sits right on the <Money value={bufferCents} className="font-medium text-text" /> buffer.
-                </p>
-              )}
+                <Button
+                  size="sm"
+                  variant="outline"
+                  onClick={() => setWhatIfCents(curveQuery.data.openingBalanceCents - withdrawable)}
+                >
+                  Preview taking it out
+                </Button>
+              ) : null}
             </div>
           ) : null}
           <Chart

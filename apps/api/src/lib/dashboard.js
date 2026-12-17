@@ -18,6 +18,7 @@ import {
   resolveActiveAllocation,
 } from "./allocation.js";
 import { getBackupStatus } from "./backup.js";
+import { loadBalanceCurve } from "./balance-curve.js";
 import { bankRecordOn, compareWithBank, readBankRecord, snapshotAsResult } from "./bank.js";
 import { projectActiveBills } from "./bills.js";
 import { todayIso } from "./dates.js";
@@ -42,6 +43,10 @@ const UPCOMING_COUNT = 5;
 
 // The net-worth card's window: twelve months back from the reported date.
 const NET_WORTH_DAYS = 365;
+
+// How far ahead the bills account has to hold up for "you could take out": the
+// same twelve months the balance curve on /costs/fixed is drawn over.
+const TAKE_OUT_WINDOW_DAYS = 365;
 
 // A balance older than this makes every figure derived from it quietly wrong,
 // so the dashboard says so (phases/10-dashboard.md "Net worth").
@@ -253,6 +258,37 @@ async function loadUpcomingBills(db, on) {
     })),
     dueNext14DaysCents: sumCents(ascending.filter((i) => i.dueDate < dueSoonCutoff).map(amountOf)),
     dueSoonDays: DUE_SOON_DAYS,
+  };
+}
+
+/**
+ * What could come out of the bills account, read off the balance curve
+ * /costs/fixed draws. The curve starts from the account's latest balance, which
+ * is about now, so the dashboard only shows this when it is showing today.
+ *
+ * Null when there is nothing honest to say: no pay schedule, no bills (the
+ * whole balance would read as spare), or no balance ever recorded (the curve
+ * would start from a zero nobody entered).
+ *
+ * @param {import("@budget/schema").Db} db
+ * @param {IsoDate} on
+ * @param {AllocationContext} context
+ */
+async function loadTakeOut(db, on, context) {
+  const curve = await loadBalanceCurve(db, {
+    window: { from: on, to: addDaysIso(on, TAKE_OUT_WINDOW_DAYS) },
+    context,
+  });
+  if (!curve || curve.billCount === 0 || curve.savedOpeningBalance.source === "none") return null;
+  const { withdrawableCents, shortfallCents, bufferCents, openingBalanceCents, savedOpeningBalance } = curve;
+  return {
+    withdrawableCents,
+    shortfallCents,
+    bufferCents,
+    openingBalanceCents,
+    source: savedOpeningBalance.source,
+    accountName: savedOpeningBalance.accountName,
+    asAt: savedOpeningBalance.asAt,
   };
 }
 
@@ -769,6 +805,7 @@ export async function loadDashboard(db, on, { backupDir } = {}) {
     record,
     allAccounts,
     paySegments,
+    takeOut,
   ] = await Promise.all([
     loadAccountsWithBalances(db),
     loadUpcomingBills(db, on),
@@ -785,6 +822,7 @@ export async function loadDashboard(db, on, { backupDir } = {}) {
     // Archived ones too: a transfer to an account closed since is still named.
     db.query.accounts.findMany({ columns: { id: true, name: true } }),
     loadPaySegments(db),
+    loadTakeOut(db, on, context),
   ]);
   const accountNameById = new Map(allAccounts.map((a) => [a.id, a.name]));
   /** @param {string} accountId */
@@ -1100,6 +1138,7 @@ export async function loadDashboard(db, on, { backupDir } = {}) {
       billCount: billsPayload.billCount,
       unconfirmedDueDateCount: billsPayload.unconfirmedDueDateCount,
     },
+    takeOut,
     variable: rollUpVariable(context),
     allocation: allocationPayload,
     bank,

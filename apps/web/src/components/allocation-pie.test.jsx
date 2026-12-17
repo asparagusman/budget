@@ -11,14 +11,14 @@ const resultOf = (cents) => ({ transfers: cents.map((perMonthCents, i) => ({ acc
 
 describe("AccountsPie", () => {
   it("gives nine accounts nine different colours", () => {
-    const { container } = render(<AccountsPie accounts={accounts} result={resultOf([1, 2, 3, 4, 5, 6, 7, 8, 9])} />);
+    const { container } = render(<AccountsPie noun="month" shown={(t) => t.perMonthCents} accounts={accounts} result={resultOf([1, 2, 3, 4, 5, 6, 7, 8, 9])} />);
     const fills = [...container.querySelectorAll("path")].map((p) => p.getAttribute("fill"));
     expect(fills).toHaveLength(9);
     expect(new Set(fills).size).toBe(9);
   });
 
   it("lists the biggest share first and leaves out accounts that get nothing", () => {
-    render(<AccountsPie accounts={accounts} result={resultOf([100, 0, 300])} />);
+    render(<AccountsPie noun="month" shown={(t) => t.perMonthCents} accounts={accounts} result={resultOf([100, 0, 300])} />);
     const rows = screen.getAllByRole("listitem").map((row) => row.textContent);
     expect(rows).toHaveLength(2);
     expect(rows[0]).toContain("Account 2");
@@ -26,7 +26,7 @@ describe("AccountsPie", () => {
   });
 
   it("still draws when everything goes to one account", () => {
-    const { container } = render(<AccountsPie accounts={accounts} result={resultOf([500])} />);
+    const { container } = render(<AccountsPie noun="month" shown={(t) => t.perMonthCents} accounts={accounts} result={resultOf([500])} />);
     expect(container.querySelector("circle")).not.toBeNull();
   });
 });
@@ -36,7 +36,7 @@ describe("LinesPie", () => {
   const line = (i, perMonthCents, accountId) => ({ id: `line-${i}`, label: `Line ${i}`, accountId, perMonthCents, shownCents: perMonthCents / 2 });
 
   it("wears the same colour as the account each line pays into", () => {
-    const accountsView = render(<AccountsPie accounts={accounts} result={resultOf([300, 100])} />);
+    const accountsView = render(<AccountsPie noun="month" shown={(t) => t.perMonthCents} accounts={accounts} result={resultOf([300, 100])} />);
     const ofAccounts = [...accountsView.container.querySelectorAll("path")].map((p) => p.getAttribute("fill"));
     const { container } = render(
       <LinesPie accounts={accounts} noun="fortnight" lines={[line(0, 300, "account-0"), line(1, 100, "account-1")]} />,

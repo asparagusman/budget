@@ -1,4 +1,5 @@
 import { useCallback } from "react";
+import { useSelectOnEntry } from "./use-select-on-entry.js";
 
 /**
  * A number field that behaves like a spreadsheet cell instead of like the
@@ -31,8 +32,9 @@ import { useCallback } from "react";
  *
  * So: a text input with a decimal keypad, a keystroke filter, and stepping on
  * the arrow keys with steps sized to what the field actually means (Shift for
- * x10, Alt for a tenth). Digits are the operator's to type; the value stays a
- * string all the way to `textToLineValue`.
+ * x10, Alt for a tenth). Clicking or tabbing in selects the figure, ready to be
+ * typed over (lib/use-select-on-entry.js). Digits are the operator's to type;
+ * the value stays a string all the way to `textToLineValue`.
  *
  * @param {{
  *   value: string,
@@ -44,6 +46,7 @@ import { useCallback } from "react";
  */
 export function useNumericText({ value, onChange, step = 1, min, max }) {
   const pattern = min === undefined || min < 0 ? SIGNED : UNSIGNED;
+  const selectOnEntry = useSelectOnEntry();
 
   const handleChange = useCallback(
     /** @param {import("react").ChangeEvent<HTMLInputElement>} e */
@@ -101,6 +104,7 @@ export function useNumericText({ value, onChange, step = 1, min, max }) {
   }, [max, min, onChange, value]);
 
   return {
+    ...selectOnEntry,
     type: /** @type {const} */ ("text"),
     inputMode: /** @type {const} */ ("decimal"),
     autoComplete: /** @type {const} */ ("off"),

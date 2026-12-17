@@ -1,6 +1,6 @@
 import { useDeferredValue, useEffect, useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Link, useNavigate } from "@tanstack/react-router";
+import { Link, useNavigate, useSearch } from "@tanstack/react-router";
 import { addDaysIso, payScheduleAt } from "@budget/engine";
 import {
   CalendarClockIcon,
@@ -186,6 +186,7 @@ function CategoryManagerDialog({ open, onOpenChange, categories, submitting, onC
  */
 export function FixedCostsPage() {
   const navigate = useNavigate();
+  const { curve: arriveAtCurve } = useSearch({ strict: false });
   const confirm = useConfirm();
   const queryClient = useQueryClient();
   const { locale } = useSettings();
@@ -828,7 +829,7 @@ export function FixedCostsPage() {
         />
       </section>
 
-      <BillsBalanceCurve window={curveWindow} />
+      <BillsBalanceCurve window={curveWindow} arriveAt={arriveAtCurve} />
 
       <CategoryManagerDialog
         open={categoryManagerOpen}

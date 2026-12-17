@@ -98,7 +98,7 @@ function DayDetailSheet({ date, onOpenChange, instances, isPayday, billsById }) 
   const total = instances.reduce((sum, i) => sum + (i.actualCents ?? i.expectedCents), 0);
   return (
     <Sheet open={date !== null} onOpenChange={onOpenChange}>
-      <SheetContent side="bottom" scrollable className="max-h-[80vh]">
+      <SheetContent side="bottom" scrollable className="max-h-[80dvh]">
         <SheetHeader>
           <SheetTitle>{date ? DAY_LONG.format(localDate(date)) : null}</SheetTitle>
           <SheetDescription>

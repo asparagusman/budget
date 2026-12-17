@@ -656,7 +656,7 @@ export function BillDetailSheet({ billId, figures, onOpenChange, categories, peo
 
   return (
     <Sheet open={billId !== null} onOpenChange={handleOpenChange}>
-      <SheetContent side="bottom" scrollable className="max-h-[90vh]">
+      <SheetContent side="bottom" scrollable className="max-h-[90dvh]">
         <SheetHeader>
           <SheetTitle className="flex flex-wrap items-center gap-2">
             {bill?.name ?? "Bill"}

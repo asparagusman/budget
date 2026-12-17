@@ -123,20 +123,24 @@ function SharePie({ title, slices, noun }) {
 /**
  * Which accounts the whole pay lands in, costs included.
  *
- * @param {{ result: AllocationResult, accounts: FlowAccount[] }} props
+ * @param {{
+ *   result: AllocationResult, accounts: FlowAccount[], noun: string,
+ *   shown: (transfer: AllocationResult["transfers"][number]) => number,
+ * }} props `shown` is a transfer's amount in the period the page is showing.
  */
-export function AccountsPie({ result, accounts }) {
+export function AccountsPie({ result, accounts, noun, shown }) {
   // The same colour per account as every other chart in the app.
   const colors = useMemo(() => entityColors(accounts.map((a) => a.id)), [accounts]);
   return (
     <SharePie
       title="Where the money goes"
-      noun="month"
+      noun={noun}
       slices={result.transfers.map((t) => ({
         id: t.accountId,
         label: accountName(accounts, t.accountId),
         color: colorFor(colors, t.accountId),
         cents: t.perMonthCents,
+        shownCents: shown(t),
       }))}
     />
   );
